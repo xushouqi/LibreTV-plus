@@ -784,10 +784,11 @@ function HomePanel() {
   );
 }
 
-/** 自定义栏目的电影/剧集选择：与设置面板其他下拉共用同一套自定义组件 */
+/** 自定义栏目的三大类选择：与手机端一致，综艺是独立一级栏目 */
 const DOUBAN_TYPE_OPTIONS: DropdownOption[] = [
   { value: 'movie', label: '电影' },
   { value: 'tv', label: '剧集' },
+  { value: 'show', label: '综艺' },
 ];
 
 /**

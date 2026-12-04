@@ -7,10 +7,10 @@ import { useAppStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
 import type { DoubanItem } from '@/lib/types';
 import {
-  MOVIE_TAGS,
-  TV_TAGS,
   normalizeDoubanCategories,
+  tagsOfType,
   type DoubanCategory,
+  type DoubanCategoryType,
 } from '@/lib/douban-categories';
 import { mergeRecommendationPages, nextRecommendationOffset, RECOMMEND_PAGE_SIZE } from '@/lib/recommendation-pages';
 import { DoubanCard } from './video-card';
@@ -29,7 +29,8 @@ export function RecommendSection({ onPick }: { onPick: (title: string) => void }
 }
 
 /**
- * 豆瓣推荐：影视切换 + 标签筛选；设置里配置了自定义栏目时改为按栏目切换。
+ * 豆瓣推荐：电影 / 剧集 / 综艺 三个一级栏目 + 二级标签筛选；
+ * 设置里配置了自定义栏目时改为按栏目切换。
  * 首批 50 条，滚动接近列表末尾时获取下一批真实数据；分类之间隔离缓存。
  * 空页/完全重复页停止；下一页失败时保留现有卡片，用户可以重试。
  */
@@ -40,7 +41,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
   const custom = categories.length > 0;
   const first = categories[0];
   const [activeId, setActiveId] = useState<string | null>(first?.id ?? null);
-  const [type, setType] = useState<'movie' | 'tv'>(first?.type ?? 'movie');
+  const [type, setType] = useState<DoubanCategoryType>(first?.type ?? 'movie');
   const [tag, setTag] = useState(first?.tag ?? '热门');
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
@@ -66,7 +67,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
     retry: false,
   });
 
-  const tags = type === 'movie' ? MOVIE_TAGS : TV_TAGS;
+  const tags = tagsOfType(type);
   const items = useMemo(() => mergeRecommendationPages(query.data?.pages ?? []), [query.data]);
   const { hasNextPage, isFetching, isFetchNextPageError, fetchNextPage } = query;
 
@@ -80,9 +81,10 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
     return () => observer.disconnect();
   }, [hasNextPage, isFetching, isFetchNextPageError, fetchNextPage, type, tag]);
 
-  const switchType = (t: 'movie' | 'tv') => {
+  const switchType = (t: DoubanCategoryType) => {
     if (t === type) return;
     setType(t);
+    // 综艺没有二级标签，tag 用「热门」；服务端会忽略并固定走综艺周榜
     setTag('热门');
   };
 
@@ -105,6 +107,9 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
               <TypeButton active={type === 'tv'} onClick={() => switchType('tv')}>
                 剧集
               </TypeButton>
+              <TypeButton active={type === 'show'} onClick={() => switchType('show')}>
+                综艺
+              </TypeButton>
             </div>
           </div>
         </div>
@@ -125,7 +130,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
             </button>
           ))}
         </div>
-      ) : (
+      ) : tags.length > 0 ? (
         <div className="flex flex-wrap gap-1.5 mb-4">
           {tags.map((t) => (
             <button
@@ -140,7 +145,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
             </button>
           ))}
         </div>
-      )}
+      ) : null}
 
       {query.isError && items.length === 0 ? (
         <div className="text-center text-sm text-faint py-8">

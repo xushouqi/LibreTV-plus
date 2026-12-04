@@ -4,8 +4,10 @@ import {
   DOUBAN_TAG_MAX_LENGTH,
   MAX_DOUBAN_CATEGORIES,
   MOVIE_TAGS,
+  SHOW_TAGS,
   TV_TAGS,
   normalizeDoubanCategories,
+  tagsOfType,
   type DoubanCategory,
 } from './douban-categories';
 
@@ -65,5 +67,30 @@ describe('normalizeDoubanCategories', () => {
     expect(MOVIE_TAGS).toContain('韩国');
     expect(MOVIE_TAGS).toContain('华语');
     expect(TV_TAGS).toContain('美剧');
+  });
+
+  it('综艺是独立一级栏目：剧集标签里不再有「综艺」，综艺本身无二级标签', () => {
+    expect(TV_TAGS).not.toContain('综艺');
+    expect(SHOW_TAGS).toEqual([]);
+    expect(tagsOfType('movie')).toBe(MOVIE_TAGS);
+    expect(tagsOfType('tv')).toBe(TV_TAGS);
+    expect(tagsOfType('show')).toEqual([]);
+  });
+
+  it('type=show 必须原样保留，不能被归一成 movie', () => {
+    const result = normalizeDoubanCategories([
+      { id: 's1', name: '综艺', type: 'show', tag: '热门' },
+    ]);
+    expect(result).toHaveLength(1);
+    expect(result[0].type).toBe('show');
+  });
+
+  it('历史数据的 movie/tv 不受影响，非法 type 仍回落到 movie', () => {
+    const result = normalizeDoubanCategories([
+      category('电影推荐', 'movie', '热门'),
+      category('剧集推荐', 'tv', '美剧'),
+      { id: 'z', name: '旧的', type: '综艺', tag: '综艺' },
+    ]);
+    expect(result.map((c) => c.type)).toEqual(['movie', 'tv', 'movie']);
   });
 });

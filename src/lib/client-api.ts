@@ -196,7 +196,11 @@ export const api = {
     }
   },
 
-  douban: (type: 'movie' | 'tv', tag: string, pageStart: number, pageSize: number, signal?: AbortSignal) => {
+  /**
+   * 推荐内容。`type` 三态：movie 走豆瓣直连，tv 走豆瓣组合标签搜索，
+   * show 走综艺周榜（与手机端一致的一级栏目）。
+   */
+  douban: (type: 'movie' | 'tv' | 'show', tag: string, pageStart: number, pageSize: number, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ type, tag, pageStart: String(pageStart), pageSize: String(pageSize) });
     return request<DoubanResponse>(`/api/douban?${sp.toString()}`, { signal });
   },

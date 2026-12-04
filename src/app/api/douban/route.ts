@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { fetchDoubanRecommend } from '@/lib/douban';
-import { fetchRecommendFromHotLists, hotListsForRecommend } from '@/lib/douban-hot';
+import { fetchTvRecommend } from '@/lib/douban-hot';
 
 export const runtime = 'nodejs';
 
@@ -37,11 +37,7 @@ export async function GET(req: Request) {
   try {
     const items = kind === 'movie'
       ? await fetchDoubanRecommend('movie', tag, pageStart, pageSize)
-      : await fetchRecommendFromHotLists(
-          hotListsForRecommend(isShow ? 'show' : 'tv', tag),
-          pageStart,
-          pageSize
-        );
+      : await fetchTvRecommend(isShow ? 'show' : 'tv', tag, pageStart, pageSize);
     return NextResponse.json({ items });
   } catch (err) {
     return NextResponse.json(

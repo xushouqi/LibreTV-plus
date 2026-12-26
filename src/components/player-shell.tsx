@@ -14,6 +14,7 @@ import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
 import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar';
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
+import { isDirectMediaUrl, isLibraryFileUrl } from '@/lib/library-match';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import {
   findActiveSegment,
@@ -90,6 +91,8 @@ interface PlayerShellProps {
   episodeKey?: string;
   /** 下一集 m3u8 地址：当前集预取完成后预热下一集前 7 分钟 */
   nextUrl?: string;
+  /** 媒体库缓存文件播放失败时的回退地址（源站地址）：仅在播放媒体库缓存时由播放页传入 */
+  fallbackUrl?: string;
   nextEpisodeKey?: string;
   /** 进度恢复：优先 URL position，其次查询该回调（返回 0 表示无记录） */
   getRestorePosition?: () => number | Promise<number>;
@@ -127,6 +130,7 @@ export function PlayerShell({
   episodeKey,
   nextUrl,
   nextEpisodeKey,
+  fallbackUrl,
   getRestorePosition,
   onTimeUpdate,
   onEnded,
@@ -153,14 +157,14 @@ export function PlayerShell({
   const propsRef = useRef({
     url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
-    episodeKey, nextUrl, nextEpisodeKey,
+    episodeKey, nextUrl, nextEpisodeKey, fallbackUrl,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   });
   propsRef.current = {
     url, title, adFilter, autoplayNext, skipMark, autoSkipSegments, volumeBoost, miniProgressBar,
     pendingStart, onPendingStart, onPlayerApi, onRecordSegment,
-    episodeKey, nextUrl, nextEpisodeKey,
+    episodeKey, nextUrl, nextEpisodeKey, fallbackUrl,
     getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
     onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
   };
@@ -237,14 +241,16 @@ export function PlayerShell({
   const ensurePrefetch = (mediaUrl: string, currentTime: number, horizonSeconds?: number) => {
     const p = propsRef.current;
     if (!p.episodeKey) return;
+    // 预取器只面向 HLS 分片：媒体库本地 MP4 / 直链没有 m3u8 可解析，直接跳过
+    if (isDirectMediaUrl(mediaUrl)) return;
     getVideoPrefetcher().ensure({
       m3u8Url: mediaUrl,
       currentTime,
       episodeKey: p.episodeKey,
       horizonSeconds,
       onProgress: (stats) => {
-        // 当前集预取完成且存在下一集：用独立预取器预热下一集前 7 分钟
-        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey) {
+        // 当前集预取完成且存在下一集（且下一集是 m3u8 源）：用独立预取器预热下一集前 7 分钟
+        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey && !isDirectMediaUrl(p.nextUrl)) {
           getNextEpisodePrefetcher().ensure({
             m3u8Url: p.nextUrl,
             currentTime: 0,
@@ -363,6 +369,7 @@ export function PlayerShell({
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
     hlsRef.current?.destroy();
+    hlsRef.current = null;
     currentMediaUrlRef.current = mediaUrl;
     const hls = new Hls(buildHlsConfig());
     hlsRef.current = hls;
@@ -477,7 +484,68 @@ export function PlayerShell({
     });
   };
 
-  /** 换集：重置每集状态并切换到新 HLS 源（不重建 ArtPlayer）。 */
+  /**
+   * 直连播放（媒体库本地 MP4 / .mp4 直链）：
+   * 不走 hls.js，直接把地址交给 <video>（video.src）；进度恢复复用同一套 restoredRef 守卫。
+   * 播放结束后再次调用同一地址时，需要先 reset 再重设 src，否则浏览器不会重新加载。
+   */
+  const setupDirect = (video: HTMLVideoElement, mediaUrl: string) => {
+    restoreCleanupRef.current?.();
+    restoreCleanupRef.current = null;
+    hlsRef.current?.destroy();
+    hlsRef.current = null;
+    currentMediaUrlRef.current = mediaUrl;
+    // 直连没有 MSE 分片可作健康信号：以 video:playing 为准（下播事件里用该标记清错误遮罩）
+    mediaHealthyRef.current = true;
+
+    const restoreAndStart = async () => {
+      if (restoredRef.current) return;
+      const duration = artRef.current?.duration || video.duration || 0;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      try {
+        const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
+        const currentDuration = artRef.current?.duration || video.duration || duration;
+        if (saved > 10 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
+          if (artRef.current) artRef.current.currentTime = saved;
+          showHint(`已从 ${formatTime(saved)} 继续播放`);
+        }
+        restoredRef.current = true;
+        restoreCleanupRef.current?.();
+        restoreCleanupRef.current = null;
+        video.play().catch(() => {});
+      } catch {
+        // IndexedDB 读取失败时不阻塞播放
+      }
+    };
+
+    const restoreEvents = ['loadedmetadata', 'durationchange', 'canplay'] as const;
+    const onRestoreEvent = () => { void restoreAndStart(); };
+    restoreEvents.forEach((event) => video.addEventListener(event, onRestoreEvent));
+    restoreCleanupRef.current = () => {
+      restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
+    };
+
+    // 先 reset 再设 src：切集/重试时同一地址也能重新走一遍加载流程
+    try {
+      if (artRef.current) artRef.current.reset();
+      else video.removeAttribute('src');
+    } catch { /* 忽略 */ }
+    video.src = mediaUrl;
+    video.load();
+    // 恢复倍速（换源后浏览器会回到 defaultPlaybackRate）
+    const rate = video.defaultPlaybackRate;
+    if (Number.isFinite(rate) && rate > 0) video.playbackRate = rate;
+    void restoreAndStart();
+    video.play().catch(() => {});
+  };
+
+  /** 按地址选择播放链路：m3u8 走 hls.js，媒体库本地 MP4 / 直链走原生 video */
+  const setupMedia = (video: HTMLVideoElement, mediaUrl: string) => {
+    if (isDirectMediaUrl(mediaUrl)) setupDirect(video, mediaUrl);
+    else setupHls(video, mediaUrl, true);
+  };
+
+  /** 换集：重置每集状态并切换到新媒体源（不重建 ArtPlayer）。 */
   const loadEpisode = (targetUrl: string) => {
     if (!targetUrl) return;
     mediaHealthyRef.current = true;
@@ -499,7 +567,7 @@ export function PlayerShell({
     setShowPoster(true);
     const art = artRef.current;
     if (!art) return;
-    setupHls(art.video, targetUrl, true);
+    setupMedia(art.video, targetUrl);
   };
 
   // —— 创建播放器（仅一次，挂载即创建） ——
@@ -525,10 +593,13 @@ export function PlayerShell({
 
     let lastSave = 0;
 
+    // 初始地址若本身就是可直连的 MP4（媒体库本地文件 / .mp4 直链），type 与 customType
+    // 需要对应走原生 video 分支；m3u8 仍交给 hls.js（customType.m3u8）。
+    const initialDirect = isDirectMediaUrl(initialUrl);
     const art = new Artplayer({
       container: containerRef.current,
       url: initialUrl,
-      type: 'm3u8',
+      type: initialDirect ? 'direct' : 'm3u8',
       volume: 0.8,
       autoplay: true,
       pip: true,
@@ -579,6 +650,10 @@ export function PlayerShell({
       customType: {
         m3u8: (video: HTMLVideoElement, mediaUrl: string) => {
           setupHls(video, mediaUrl, true);
+        },
+        // 媒体库本地 MP4 / 直链：走原生 <video>，不经过 hls.js
+        direct: (video: HTMLVideoElement, mediaUrl: string) => {
+          setupDirect(video, mediaUrl);
         },
       },
     });
@@ -699,7 +774,15 @@ export function PlayerShell({
       if (!playbackStartedRef.current && !videoErrorRetryUsedRef.current) {
         videoErrorRetryUsedRef.current = true;
         showHint('播放异常，正在重试...');
-        setupHls(art.video, currentMediaUrlRef.current, true);
+        setupMedia(art.video, currentMediaUrlRef.current);
+        return;
+      }
+      // 媒体库缓存文件不可用（被删除/损坏）：回退到源站地址继续播放。
+      // 只在「当前地址是媒体库文件」时回退：切回源站后即便再出错也不会来回打转
+      const fallback = propsRef.current.fallbackUrl;
+      if (isLibraryFileUrl(currentMediaUrlRef.current) && fallback) {
+        showHint('媒体库缓存不可用，已回退源站播放');
+        loadEpisode(fallback);
         return;
       }
       setError('视频播放失败，请尝试其他视频源');
@@ -1056,6 +1139,7 @@ export function PlayerShell({
   const firstAdFilterRef = useRef(true);
   useEffect(() => {
     if (firstAdFilterRef.current) { firstAdFilterRef.current = false; return; }
+    // 只有 HLS 链路需要重建 loader；媒体库本地 MP4 / 直链没有分片可过滤，保持不变
     if (artRef.current && hlsRef.current) {
       // 用当前实际媒体地址：代理回退生效时切广告过滤不应跳回直连形式
       loadEpisode(currentMediaUrlRef.current || propsRef.current.url);

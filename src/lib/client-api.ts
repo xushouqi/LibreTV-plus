@@ -282,6 +282,40 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /**
+   * 解析某部影片/某几集的媒体库缓存地址（POST /api/library/playable）。
+   * 命中返回 { 集号: '/api/library/file?path=...' }，未命中为空对象。
+   */
+  libraryPlayable: (payload: {
+    titles: string[];
+    season?: number;
+    episodes?: Array<number | { episode: number; url?: string }>;
+    url?: string;
+  }) =>
+    request<{ enabled: boolean; byEpisode: Record<string, string>; matched: number; active?: boolean }>(
+      '/api/library/playable',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  /**
+   * 媒体库本地文件探测（HEAD）：判断某个已入库文件是否仍在媒体库中。
+   * 播放页用它做「文件被删/移走时回退源站」的兜底；不抛错，只返回是否可用。
+   */
+  libraryFileAvailable: async (fileUrl: string, signal?: AbortSignal): Promise<boolean> => {
+    try {
+      const res = await fetch(fileUrl, { method: 'HEAD', signal });
+      if (res.status === 401) throwForAuthStatus(res);
+      return res.ok;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      return false;
+    }
+  },
+
   /** 取消运行中/排队中的任务 */
   libraryCancelTask: (id: string) =>
     request<{ task: import('./library-client').LibraryTask }>(`/api/library/tasks/${encodeURIComponent(id)}`, {

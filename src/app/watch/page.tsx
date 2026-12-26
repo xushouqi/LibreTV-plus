@@ -5,7 +5,7 @@ import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
-import { api } from '@/lib/client-api';
+import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
 // 播放器（artplayer + hls.js）按需加载：拆出独立 chunk，不占首屏 First Load JS
 const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) => m.PlayerShell), {
   ssr: false,
@@ -32,6 +32,8 @@ import { LibraryDialog } from '@/components/library-dialog';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
+import { isDirectMediaUrl } from '@/lib/library-match';
+import type { AuthStatusResponse } from '@/lib/types';
 import { qualityKey } from '@/lib/quality';
 import {
   clearProgress,
@@ -136,6 +138,79 @@ function WatchContent() {
     if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
     return indexParam;
   }, [episodes, indexParam]);
+
+  // —— 媒体库缓存（已入库的集视为缓存，播放时自动优先调用） ——
+  // 服务端是否启用入库：与全站共用 /api/status 缓存，不额外发请求
+  const statusQuery = useQuery({
+    queryKey: STATUS_QUERY_KEY,
+    queryFn: () => api.status(),
+  });
+  const libraryEnabled = Boolean((statusQuery.data as AuthStatusResponse | undefined)?.libraryEnabled);
+
+  // 用于匹配的片名：详情标题（入库用的就是它）与标题参数（可能带后缀/别名）
+  const cacheTitles = useMemo(() => {
+    const list = [detailQuery.data?.videoInfo?.title, titleParam]
+      .map((t) => (typeof t === 'string' ? t.trim() : ''))
+      .filter(Boolean);
+    return Array.from(new Set(list));
+  }, [detailQuery.data?.videoInfo?.title, titleParam]);
+
+  // 一次请求解析全部剧集的媒体库缓存地址（服务端合并任务记录 + 媒体库目录索引）
+  const playableQuery = useQuery({
+    queryKey: ['library-playable', cacheTitles.join('|'), episodes.length, episodes[0] ?? '', episodes[episodes.length - 1] ?? '', directUrl],
+    queryFn: () =>
+      api.libraryPlayable({
+        titles: cacheTitles,
+        season: 1,
+        episodes: episodes.length > 0 ? episodes.map((url, i) => ({ episode: i + 1, url })) : [],
+        url: directUrl || undefined,
+      }),
+    enabled: Boolean(verified && libraryEnabled && cacheTitles.length > 0 && (episodes.length > 0 || directUrl)),
+    staleTime: 15_000,
+    // 该片还有入库任务在下载：每 4 秒刷新，下载完成的那一集自动切到媒体库缓存
+    refetchInterval: (query) => (query.state.data?.active ? 4000 : false),
+  });
+  const playableByEpisode = useMemo(
+    () => playableQuery.data?.byEpisode ?? {},
+    [playableQuery.data]
+  );
+
+  // 无剧集列表（纯直连链接）时：按当前直连地址/片名找是否已入库
+  const directLibraryUrl = useMemo(() => {
+    if (!libraryEnabled || episodes.length > 0 || !directUrl) return null;
+    return playableByEpisode['1'] ?? null;
+  }, [libraryEnabled, episodes.length, directUrl, playableByEpisode]);
+
+  // 当前集命中的媒体库文件地址（仅在服务端启用入库时才有值）
+  const libraryUrlForCurrent = useMemo(() => {
+    if (episodes.length > 0) return playableByEpisode[String(currentIndex + 1)] ?? null;
+    return directLibraryUrl;
+  }, [episodes.length, playableByEpisode, currentIndex, directLibraryUrl]);
+
+  // 缓存文件是否还在：入库后文件可能被手动删除/移动，这里 HEAD 探测一次，不在则回退源站
+  const libraryProbe = useQuery({
+    queryKey: ['library-file-available', libraryUrlForCurrent],
+    queryFn: ({ signal }) => api.libraryFileAvailable(libraryUrlForCurrent!, signal),
+    enabled: Boolean(verified && libraryUrlForCurrent),
+    staleTime: 0,
+    retry: false,
+  });
+  // 探测未返回时先用缓存（乐观），返回 false 立即回退源站
+  const libraryCacheUrl =
+    libraryUrlForCurrent && libraryProbe.data !== false ? libraryUrlForCurrent : null;
+  const isLibraryPlayback = Boolean(libraryCacheUrl);
+  // 实际交给播放器的地址：命中媒体库缓存则播本地文件，否则播源站
+  const playbackUrl = libraryCacheUrl || currentUrl;
+
+  // 剧集列表角标：已入库（有缓存）的集
+  const libraryCachedSet = useMemo(() => {
+    const set = new Set<number>();
+    for (const key of Object.keys(playableByEpisode)) {
+      const n = parseInt(key, 10);
+      if (Number.isFinite(n) && n >= 1) set.add(n - 1);
+    }
+    return set;
+  }, [playableByEpisode]);
 
   // 跳过片段按剧名记忆：换集不变，换源到同名资源也能命中。
   // 标题缺失（直连链接）时退回 source:vodId，至少保证本源本片可用。
@@ -265,6 +340,20 @@ function WatchContent() {
 
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
 
+  // 首次渲染先等入库任务拉完：否则播放器会先用源站地址起播、任务到达后又切到缓存地址重启一次。
+  // 一旦播放器已经挂载过，后续任务列表刷新/状态晚到都不得再把播放器卸载重建（会黑屏丢进度）。
+  const libraryResolving =
+    statusQuery.isLoading ||
+    (Boolean(libraryEnabled) &&
+      cacheTitles.length > 0 &&
+      (episodes.length > 0 || Boolean(directUrl)) &&
+      playableQuery.isLoading);
+  const [playerMounted, setPlayerMounted] = useState(false);
+  useEffect(() => {
+    if ((currentUrl || playbackUrl) && !libraryResolving) setPlayerMounted(true);
+  }, [currentUrl, playbackUrl, libraryResolving]);
+  const waitLibrary = libraryResolving && !playerMounted;
+
   if (!verified) {
     return (
       <div className="min-h-screen flex items-center justify-center">
@@ -298,6 +387,11 @@ function WatchContent() {
             <p className="text-xs text-faint">
               {source.name}
               {episodes.length > 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
+              {isLibraryPlayback && (
+                <span className="ml-1.5 inline-flex items-center rounded bg-success/15 px-1.5 py-px text-[10px] text-success align-middle" title="该集已入库，正在播放媒体库缓存文件">
+                  媒体库缓存
+                </span>
+              )}
             </p>
           </div>
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -342,9 +436,10 @@ function WatchContent() {
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
           <div>
             <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
-              {currentUrl ? (
+              {(currentUrl || playbackUrl) && !waitLibrary ? (
                 <PlayerShell
-                  url={currentUrl}
+                  url={playbackUrl}
+                  fallbackUrl={isLibraryPlayback ? currentUrl : undefined}
                   title={videoTitle}
                   adFilter={store.adFilter}
                   autoplayNext={store.autoplayNext}
@@ -357,7 +452,13 @@ function WatchContent() {
                   onPlayerApi={(api) => { playerApiRef.current = api; }}
                   onRecordSegment={handleRecordSegment}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
-                  nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
+                  nextUrl={
+                    currentIndex + 1 < episodes.length &&
+                    !playableByEpisode[String(currentIndex + 2)] &&
+                    !isDirectMediaUrl(episodes[currentIndex + 1])
+                      ? episodes[currentIndex + 1]
+                      : undefined
+                  }
                   nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
                   getRestorePosition={getRestorePosition}
                   onTimeUpdate={handleProgress}
@@ -377,7 +478,7 @@ function WatchContent() {
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
-                  {detailQuery.isLoading ? (
+                  {detailQuery.isLoading || waitLibrary ? (
                     <Spinner size="lg" />
                   ) : (
                     <p className="text-faint text-sm">
@@ -390,6 +491,15 @@ function WatchContent() {
 
             {/* 操作栏 */}
             <div className="flex flex-wrap items-center gap-2 mt-3">
+              {isLibraryPlayback && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-md bg-success/15 px-2 py-1 text-xs text-success"
+                  title="已入库的集视为缓存：播放时自动优先读取媒体库文件，不再走采集站"
+                >
+                  <Icon name="archive" className="w-3.5 h-3.5" />
+                  正在播放媒体库缓存
+                </span>
+              )}
               <button
                 className="btn-ghost btn-sm"
                 disabled={currentIndex <= 0}
@@ -487,6 +597,7 @@ function WatchContent() {
                     key={realIndex}
                     index={realIndex}
                     active={realIndex === currentIndex}
+                    cached={libraryCachedSet.has(realIndex)}
                     onClick={() => goEpisode(realIndex)}
                   />
                 ))}
@@ -534,7 +645,18 @@ function WatchContent() {
 }
 
 /** 集数按钮：激活时自动滚动进可视区（长剧列表） */
-function EpisodeButton({ index, active, onClick }: { index: number; active: boolean; onClick: () => void }) {
+function EpisodeButton({
+  index,
+  active,
+  cached,
+  onClick,
+}: {
+  index: number;
+  active: boolean;
+  /** 该集已入库（媒体库有缓存，播放时自动命中） */
+  cached?: boolean;
+  onClick: () => void;
+}) {
   const ref = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -544,10 +666,17 @@ function EpisodeButton({ index, active, onClick }: { index: number; active: bool
   return (
     <button
       ref={ref}
-      className={cn('btn btn-sm !px-1', active ? 'episode-active' : 'btn-ghost')}
+      className={cn('btn btn-sm !px-1 relative', active ? 'episode-active' : 'btn-ghost')}
       onClick={onClick}
+      title={cached ? `第 ${index + 1} 集（已入库，播放时自动使用媒体库缓存）` : undefined}
     >
       {index + 1}
+      {cached && (
+        <span
+          className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-success"
+          aria-label="已入库"
+        />
+      )}
     </button>
   );
 }

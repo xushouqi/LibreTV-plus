@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { useToast } from './toast';
 import { useFocusTrap } from './use-focus-trap';
 import { api, ApiError } from '@/lib/client-api';
@@ -62,6 +63,7 @@ export function LibraryDialog({
   onSuccess?: () => void;
 }) {
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [status, setStatus] = useState<LibraryStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [kind, setKind] = useState<LibraryKind>('movie');
@@ -212,6 +214,7 @@ export function LibraryDialog({
           meta,
         });
         toast(`《${title.trim()}》已加入入库队列`, 'success');
+        void queryClient.invalidateQueries({ queryKey: ['library-playable'] });
         onClose();
         onSuccess?.();
         requestShowLibraryManager();
@@ -244,6 +247,7 @@ export function LibraryDialog({
       });
       const skippedNote = resolved.skipped.length > 0 ? `，跳过 ${resolved.skipped.length} 集（缺播放地址）` : '';
       toast(`《${title.trim()}》已加入入库队列（${batchRangeText}，共 ${res.tasks.length} 集${skippedNote}）`, 'success');
+      void queryClient.invalidateQueries({ queryKey: ['library-playable'] });
       onClose();
       onSuccess?.();
       requestShowLibraryManager();

@@ -23,7 +23,10 @@ export function getEnvLiveSources(): LiveSourceConfig[] {
         throw new Error(`第 ${i + 1} 项的 url 必须以 http:// 或 https:// 开头`);
       }
       return {
-        key: `envlive_${i}`,
+        // 前缀带版本号：部署方调整预置源列表后，升级前缀可让新源对所有客户端
+        // 重新走「首次出现自动启用」。客户端用 liveEnvKeysSeen 记住见过的 key，
+        // 若沿用 envlive_ 且仅重排数组，新源会落在旧 key 上被误判为「已见过」而不启用。
+        key: `envlive2_${i}`,
         name: name.trim(),
         url: url.trim().replace(/\/+$/, ''),
         epg: typeof epg === 'string' && epg.trim() ? epg.trim() : undefined,

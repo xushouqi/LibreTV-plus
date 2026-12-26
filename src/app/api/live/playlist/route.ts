@@ -69,7 +69,26 @@ export async function GET(req: Request) {
       // allowPrivate：与直播流代理同一把尺子，LIVE_ALLOW_PRIVATE=1 时自建内网 IPTV 订阅才能拉通。
       // 此前漏传该参数，fetchUpstream 的逐跳校验会回落到点播侧 checkUpstreamAllowed，
       // 内网订阅源在第一跳即被判为「目标地址不在允许范围内」，导致直播源无法添加/启用。
-      const res = await fetchUpstream(url, { timeoutMs: 15000, retries: 1, allowPrivate: true });
+      /**
+       * 超时 25 秒（2026-11-21 从 15 秒放宽）。
+       *
+       * ## 为什么原值不够
+       *
+       * App 实测出现 `GET /api/live/playlist → 502 (15728ms)`——
+       * **15728ms 正好撞上 15000ms 的超时**，说明不是被拒，是被截断。
+       *
+       * M3U 订阅普遍不小（zbds 那种综合源有几百个频道、几百 KB 到几 MB），
+       * 而托管在国外 CDN/GitHub Pages 的订阅在境内服务器上首包很慢。
+       * 15 秒对这种体量偏紧，容易"差一点点"就失败。
+       *
+       * ## 为什么不是更长
+       *
+       * 服务端有 10 分钟缓存，慢一次能换来后续所有客户端的秒开；
+       * 但用户端也在等（App 无独立超时，会一直转圈到 HTTP 层返回）。
+       * 25 秒是"容忍慢源"与"别让用户以为卡死"的折中。
+       * 真要更快只能换更稳定的订阅源，不是调超时能解决的。
+       */
+      const res = await fetchUpstream(url, { timeoutMs: 25000, retries: 1, allowPrivate: true });
       if (!res.ok) {
         return jsonError(`订阅地址请求失败: ${res.status}`, 502);
       }

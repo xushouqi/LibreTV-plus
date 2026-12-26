@@ -517,6 +517,7 @@ function WatchContent() {
         defaultEpisode={currentIndex}
         episodeCount={episodes.length}
         url={currentUrl}
+        episodes={episodes}
         meta={{
           cover: detailQuery.data?.videoInfo?.cover,
           desc: detailQuery.data?.videoInfo?.desc,

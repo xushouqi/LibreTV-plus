@@ -59,6 +59,85 @@ export interface LibraryTaskRequest {
   };
 }
 
+/** 批量入库请求体（一次入库整部剧集/综艺的多集；对应 POST /api/library/tasks/batch） */
+export interface LibraryBatchRequest {
+  kind: Exclude<LibraryKind, 'movie'>;
+  title: string;
+  year?: string;
+  season?: number;
+  episodes: { episode: number; url: string; episodeTitle?: string }[];
+  meta?: LibraryTaskRequest['meta'];
+}
+
+/** 批量入库单次上限（与服务端 MAX_LIBRARY_BATCH_EPISODES 一致） */
+export const MAX_LIBRARY_BATCH_EPISODES = 200;
+
+/** 入库范围选择（弹窗内「仅当前集 / 全集」两种模式） */
+export interface LibraryEpisodeSelection {
+  mode: 'current' | 'all';
+  /** 单集模式：目标集号（1 起） */
+  episode: number;
+  /** 全集模式：起始集号（1 起） */
+  startEpisode: number;
+  /** 全集模式：结束集号（1 起） */
+  endEpisode: number;
+  /** 按集号 1..N 顺序排列的播放地址（缺失项为空串） */
+  episodeUrls: string[];
+  /** 单集模式下目标集地址缺失/非法时的兜底地址（仅单集模式） */
+  fallbackUrl?: string;
+}
+
+export interface ResolvedLibraryEpisodes {
+  mode: 'current' | 'all';
+  /** 实际提交的「集号 + 地址」，按集号升序 */
+  episodes: { episode: number; url: string }[];
+  /** 因地址缺失/非法被跳过的集号（仅全集模式） */
+  skipped: number[];
+}
+
+const PLAYABLE_URL_RE = /^https?:\/\//i;
+
+function playableUrl(u: string | undefined): string | null {
+  if (typeof u !== 'string') return null;
+  const t = u.trim();
+  return PLAYABLE_URL_RE.test(t) ? t : null;
+}
+
+/**
+ * 把弹窗里的范围选择折算成待提交的「集号 + 地址」列表。
+ *
+ * - 单集：集号夹到 >=1，优先取 episodeUrls[集号-1]，取不到时回退 fallbackUrl
+ *   （兼容「重编号」场景：采集站把特别篇标成第 1 集、用户手动改集号）。
+ *   地址都不可用时返回单元素且 url 为空串，由调用方提示错误。
+ * - 全集：起止夹到 [1, N] 并自动纠正颠倒；缺地址的集跳过并在 skipped 里列出，
+ *   不允许把空地址当任务提交（服务端会 400 整批拒绝）。
+ */
+export function resolveLibraryEpisodes(sel: LibraryEpisodeSelection): ResolvedLibraryEpisodes {
+  const urls = sel.episodeUrls ?? [];
+  if (sel.mode !== 'all') {
+    const ep = Math.max(1, Math.floor(Number(sel.episode) || 1));
+    const url = playableUrl(urls[ep - 1]) ?? playableUrl(sel.fallbackUrl) ?? '';
+    return { mode: 'current', episodes: [{ episode: ep, url }], skipped: [] };
+  }
+  const total = urls.length;
+  if (total === 0) return { mode: 'all', episodes: [], skipped: [] };
+  const clamp = (v: number, fallback: number) => {
+    const n = Math.floor(Number(v) || 0) || fallback;
+    return Math.min(Math.max(n, 1), total);
+  };
+  let lo = clamp(sel.startEpisode, 1);
+  let hi = clamp(sel.endEpisode, total);
+  if (lo > hi) [lo, hi] = [hi, lo];
+  const episodes: { episode: number; url: string }[] = [];
+  const skipped: number[] = [];
+  for (let ep = lo; ep <= hi; ep++) {
+    const url = playableUrl(urls[ep - 1]);
+    if (url) episodes.push({ episode: ep, url });
+    else skipped.push(ep);
+  }
+  return { mode: 'all', episodes, skipped };
+}
+
 /** 入库任务抽屉的全局事件（与下载管理器同模式，HTTP/WebView 无需额外依赖） */
 export const SHOW_LIBRARY_MANAGER_EVENT = 'libretv:show-library-manager';
 

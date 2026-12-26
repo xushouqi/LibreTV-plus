@@ -12,9 +12,12 @@ import { buildEpisodeNfo, buildMovieNfo, buildTvShowNfo } from './library-nfo';
 import { downloadToFile, type ServerDownloadProgress } from './library-downloader';
 import { notifyJellyfinUpdate, testJellyfinConnection } from './jellyfin';
 import { fetchWithSafeRedirects } from './fetch-utils';
+import { MAX_LIBRARY_BATCH_EPISODES } from './library-types';
 import type {
+  CreateLibraryBatchRequest,
   CreateLibraryTaskRequest,
   LibraryConfig,
+  LibrarySourceMeta,
   LibraryTask,
 } from './library-types';
 
@@ -163,23 +166,18 @@ export function parseCreateTaskRequest(body: unknown): CreateLibraryTaskRequest 
   };
 }
 
-export async function createLibraryTask(body: unknown): Promise<LibraryTask> {
-  if (!isLibraryEnabled()) throw new Error('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）');
-  await ensureLibraryLoaded();
-  const cfg = getLibraryConfig();
-  const req = parseCreateTaskRequest(body);
-
-  // 磁盘水位：剩余空间不足直接拒绝（宁可不入，不能把 NAS 写满）
-  if (cfg.minFreeGb > 0) {
-    const disk = await getDiskFree();
-    if (disk && disk.freeBytes < cfg.minFreeGb * 1024 ** 3) {
-      const freeGb = (disk.freeBytes / 1024 ** 3).toFixed(1);
-      throw new Error(`磁盘剩余空间不足（当前 ${freeGb} GB，低于阈值 ${cfg.minFreeGb} GB），已拒绝入库`);
-    }
+/** 磁盘水位检查：剩余空间不足直接拒绝（宁可不入，不能把 NAS 写满） */
+async function assertDiskWatermark(cfg: LibraryConfig): Promise<void> {
+  if (cfg.minFreeGb <= 0) return;
+  const disk = await getDiskFree();
+  if (disk && disk.freeBytes < cfg.minFreeGb * 1024 ** 3) {
+    const freeGb = (disk.freeBytes / 1024 ** 3).toFixed(1);
+    throw new Error(`磁盘剩余空间不足（当前 ${freeGb} GB，低于阈值 ${cfg.minFreeGb} GB），已拒绝入库`);
   }
+}
 
-  const state = getState();
-  const now = Date.now();
+/** 构造并追加任务（不落盘不调度，由调用方统一 persist + schedulePump） */
+function appendTask(state: LibraryStoreState, req: CreateLibraryTaskRequest, now: number): LibraryTask {
   const task: LibraryTask = {
     id: crypto.randomUUID(),
     kind: req.kind,
@@ -200,9 +198,117 @@ export async function createLibraryTask(body: unknown): Promise<LibraryTask> {
   state.tasks.unshift(task);
   // 只保留最近 200 条任务记录，避免任务文件无限膨胀
   if (state.tasks.length > 200) state.tasks.length = 200;
+  return task;
+}
+
+export async function createLibraryTask(body: unknown): Promise<LibraryTask> {
+  if (!isLibraryEnabled()) throw new Error('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）');
+  await ensureLibraryLoaded();
+  const cfg = getLibraryConfig();
+  const req = parseCreateTaskRequest(body);
+  await assertDiskWatermark(cfg);
+
+  const state = getState();
+  const task = appendTask(state, req, Date.now());
   await persistTasks();
   schedulePump();
   return task;
+}
+
+/**
+ * 校验并规范化批量入库请求（一次入库整部剧集/综艺的多集）。
+ * 校验失败抛错且不产生任何任务——避免「提交一半才发现参数非法」。
+ */
+export function parseCreateBatchRequest(body: unknown): CreateLibraryBatchRequest {
+  if (!body || typeof body !== 'object') throw new Error('请求体必须是 JSON 对象');
+  const r = body as Record<string, unknown>;
+  const kind = r.kind;
+  if (kind !== 'tv' && kind !== 'variety') throw new Error('批量入库的 kind 必须是 tv / variety');
+  const title = typeof r.title === 'string' ? sanitizeName(r.title) : '';
+  if (!title || (title === '未命名' && !String(r.title || '').trim())) throw new Error('缺少片名 title');
+  if (!Array.isArray(r.episodes) || r.episodes.length === 0) throw new Error('缺少集列表 episodes');
+  if (r.episodes.length > MAX_LIBRARY_BATCH_EPISODES) {
+    throw new Error(`单次批量入库最多 ${MAX_LIBRARY_BATCH_EPISODES} 集，当前 ${r.episodes.length} 集`);
+  }
+  const toInt = (v: unknown, fallback: number): number => {
+    const n = parseInt(String(v ?? ''), 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const season = toInt(r.season, 1);
+  const seen = new Set<number>();
+  const episodes = r.episodes.map((raw, idx) => {
+    if (!raw || typeof raw !== 'object') throw new Error(`第 ${idx + 1} 项不是合法的集信息`);
+    const e = raw as Record<string, unknown>;
+    const episode = toInt(e.episode, 0);
+    if (!episode) throw new Error(`第 ${idx + 1} 项缺少合法的集号 episode`);
+    if (seen.has(episode)) throw new Error(`集号 ${episode} 重复`);
+    seen.add(episode);
+    const url = typeof e.url === 'string' ? e.url.trim() : '';
+    if (!/^https?:\/\//i.test(url)) throw new Error(`第 ${episode} 集的 url 必须是 http/https 地址`);
+    const epTitle = typeof e.episodeTitle === 'string' ? e.episodeTitle.trim() : '';
+    return { episode, url, episodeTitle: epTitle || undefined };
+  });
+  // 按集号升序：任务用 unshift 入队、pump 取数组尾部最旧的任务，
+  // 因此先创建的先执行——升序创建后下载顺序即第 1 集→第 N 集。
+  episodes.sort((a, b) => a.episode - b.episode);
+
+  const metaRaw = (r.meta && typeof r.meta === 'object' ? r.meta : {}) as Record<string, unknown>;
+  const strOpt = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const s = v.trim();
+    return s || undefined;
+  };
+  const meta: LibrarySourceMeta = {
+    cover: strOpt(metaRaw.cover),
+    desc: strOpt(metaRaw.desc),
+    typeName: strOpt(metaRaw.typeName),
+    area: strOpt(metaRaw.area),
+    director: strOpt(metaRaw.director),
+    actor: strOpt(metaRaw.actor),
+    remarks: strOpt(metaRaw.remarks),
+    sourceName: strOpt(metaRaw.sourceName),
+  };
+  return {
+    kind,
+    title,
+    year: strOpt(r.year),
+    season,
+    episodes,
+    meta,
+  };
+}
+
+export async function createLibraryBatch(body: unknown): Promise<LibraryTask[]> {
+  if (!isLibraryEnabled()) throw new Error('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）');
+  await ensureLibraryLoaded();
+  const cfg = getLibraryConfig();
+  const req = parseCreateBatchRequest(body);
+  await assertDiskWatermark(cfg);
+
+  const state = getState();
+  const now = Date.now();
+  // 升序遍历创建：先创建的任务在数组中更靠尾部（更旧），pump 先取到 → 执行顺序为第 1 集→第 N 集
+  const created: LibraryTask[] = [];
+  for (const ep of req.episodes) {
+    const task = appendTask(
+      state,
+      {
+        kind: req.kind,
+        title: req.title,
+        year: req.year,
+        season: req.season,
+        episode: ep.episode,
+        episodeTitle: ep.episodeTitle,
+        url: ep.url,
+        meta: req.meta,
+      },
+      now
+    );
+    created.push(task);
+  }
+  await persistTasks();
+  schedulePump();
+  return created;
 }
 
 export async function listLibraryTasks(): Promise<LibraryTask[]> {

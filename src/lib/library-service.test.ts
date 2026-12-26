@@ -285,6 +285,137 @@ describe('Jellyfin 通知', () => {
   });
 });
 
+describe('批量入库（一次入库整部剧集/综艺）', () => {
+  it('参数校验：只接受 tv/variety、episodes 非空、集号唯一、url 合法，且错误信息指出具体集', async () => {
+    await expect(
+      service.createLibraryBatch({ kind: 'movie', title: '电影', episodes: [{ episode: 1, url: 'https://a.com/1.m3u8' }] })
+    ).rejects.toThrow(/tv \/ variety/);
+    await expect(service.createLibraryBatch({ kind: 'tv', title: '剧', episodes: [] })).rejects.toThrow(/episodes/);
+    await expect(
+      service.createLibraryBatch({
+        kind: 'tv',
+        title: '剧',
+        episodes: [
+          { episode: 1, url: 'https://a.com/1.m3u8' },
+          { episode: 1, url: 'https://a.com/1b.m3u8' },
+        ],
+      })
+    ).rejects.toThrow(/集号 1 重复/);
+    await expect(
+      service.createLibraryBatch({
+        kind: 'tv',
+        title: '剧',
+        episodes: [{ episode: 3, url: 'ftp://a.com/3.m3u8' }],
+      })
+    ).rejects.toThrow(/第 3 集.*http\/https/);
+    await expect(
+      service.createLibraryBatch({
+        kind: 'tv',
+        title: '剧',
+        episodes: [{ episode: 0, url: 'https://a.com/3.m3u8' }],
+      })
+    ).rejects.toThrow(/缺少合法的集号/);
+    await expect(
+      service.createLibraryBatch({ kind: 'tv', title: '   ', episodes: [{ episode: 1, url: 'https://a.com/1.m3u8' }] })
+    ).rejects.toThrow(/title/);
+    // 反证：校验失败不产生任何任务（不会「入一半」）
+    expect(await service.listLibraryTasks()).toHaveLength(0);
+  });
+
+  it('批量上限：超过 200 集整批拒绝', async () => {
+    const episodes = Array.from({ length: 201 }, (_, i) => ({
+      episode: i + 1,
+      url: `https://a.com/${i + 1}.m3u8`,
+    }));
+    await expect(service.createLibraryBatch({ kind: 'tv', title: '长剧', episodes })).rejects.toThrow(/最多 200 集/);
+    expect(await service.listLibraryTasks()).toHaveLength(0);
+  });
+
+  it('全集入库：按集号升序入队，但下载执行顺序为第 1 集→第 N 集，最终逐集落盘', async () => {
+    // 记录实际下载顺序（按 url 的集号）
+    const downloadOrder: string[] = [];
+    downloadControl.impl = async (opts) => {
+      downloadOrder.push(opts.url);
+      await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
+      await fsp.writeFile(opts.outputFile, Buffer.from('FAKE-MP4-DATA'));
+      return { durationSeconds: 100, kind: 'hls' };
+    };
+    const urls = ['https://cdn.example.com/3.m3u8', 'https://cdn.example.com/1.m3u8', 'https://cdn.example.com/2.m3u8'];
+    // 传入顺序故意打乱：服务端按集号升序归一
+    const tasks = await service.createLibraryBatch({
+      kind: 'tv',
+      title: '全集测试剧',
+      year: '2024',
+      season: 1,
+      episodes: urls.map((url, i) => ({ episode: [3, 1, 2][i], url })),
+    });
+    expect(tasks).toHaveLength(3);
+    // 返回值按集号升序
+    expect(tasks.map((t) => t.episode)).toEqual([1, 2, 3]);
+
+    await waitFor(async () => {
+      const all = await service.listLibraryTasks();
+      return all.length === 3 && all.every((t) => t.status === 'completed');
+    });
+    // 实际下载顺序：第 1 集 → 第 2 集 → 第 3 集
+    expect(downloadOrder).toEqual([
+      'https://cdn.example.com/1.m3u8',
+      'https://cdn.example.com/2.m3u8',
+      'https://cdn.example.com/3.m3u8',
+    ]);
+    const done = await service.listLibraryTasks();
+    const paths = done.map((t) => t.outputPath).sort();
+    expect(paths).toEqual([
+      'tv/全集测试剧 (2024)/Season 01/全集测试剧 (2024) - S01E01.mp4',
+      'tv/全集测试剧 (2024)/Season 01/全集测试剧 (2024) - S01E02.mp4',
+      'tv/全集测试剧 (2024)/Season 01/全集测试剧 (2024) - S01E03.mp4',
+    ]);
+    // 每集都有同名 NFO，剧目录 tvshow.nfo 只有一份
+    const showNfo = await fsp.stat(path.join(root, 'tv/全集测试剧 (2024)/tvshow.nfo'));
+    expect(showNfo.isFile()).toBe(true);
+    const epNfos = await fsp.readdir(path.join(root, 'tv/全集测试剧 (2024)/Season 01'));
+    expect(epNfos.filter((f) => f.endsWith('.nfo')).sort()).toEqual([
+      '全集测试剧 (2024) - S01E01.nfo',
+      '全集测试剧 (2024) - S01E02.nfo',
+      '全集测试剧 (2024) - S01E03.nfo',
+    ]);
+  });
+
+  it('批量入库后单集失败可单独重试，不影响其它集', async () => {
+    let failSecond = true;
+    downloadControl.impl = async (opts) => {
+      if (failSecond && opts.url.includes('/2.m3u8')) throw new Error('第 2 集源站 502');
+      await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
+      await fsp.writeFile(opts.outputFile, Buffer.from('ok'));
+      return { durationSeconds: 10, kind: 'hls' };
+    };
+    await service.createLibraryBatch({
+      kind: 'variety',
+      title: '批量失败测试',
+      episodes: [
+        { episode: 1, url: 'https://cdn.example.com/v/1.m3u8' },
+        { episode: 2, url: 'https://cdn.example.com/v/2.m3u8' },
+      ],
+    });
+    await waitFor(async () => {
+      const all = await service.listLibraryTasks();
+      return all.length === 2 && all.every((t) => t.status === 'completed' || t.status === 'failed');
+    });
+    const all = await service.listLibraryTasks();
+    const failed = all.find((t) => t.episode === 2)!;
+    const ok = all.find((t) => t.episode === 1)!;
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toContain('第 2 集源站 502');
+    expect(ok.status).toBe('completed');
+
+    failSecond = false;
+    await service.retryLibraryTask(failed.id);
+    await waitFor(async () => (await service.getLibraryTask(failed.id))?.status === 'completed');
+    const after = await service.listLibraryTasks();
+    expect(after.filter((t) => t.status === 'completed')).toHaveLength(2);
+  });
+});
+
 describe('任务磁盘持久化与状态接口', () => {
   it('任务写入 library-tasks.json；重启（清除内存状态）后能读回并恢复中断任务', async () => {
     downloadControl.impl = async (opts) => {
@@ -297,6 +428,12 @@ describe('任务磁盘持久化与状态接口', () => {
       url: 'https://cdn.example.com/movie/index.m3u8',
     });
     await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'completed');
+    // 状态先改内存、后异步写盘：等磁盘快照也变成 completed 再模拟重启，
+    // 否则可能读到旧的 downloading 快照（重启逻辑会把它当「被中断」重跑，变成竞态偶发失败）
+    await waitFor(async () => {
+      const raw = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-tasks.json'), 'utf8'));
+      return raw.tasks?.[0]?.status === 'completed';
+    });
     const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-tasks.json'), 'utf8'));
     expect(onDisk.tasks).toHaveLength(1);
     expect(onDisk.tasks[0].title).toBe('持久化片');

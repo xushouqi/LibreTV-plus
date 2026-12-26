@@ -274,6 +274,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /** 批量创建入库任务（一次入库整部剧集/综艺的多集） */
+  libraryCreateBatch: (payload: import('./library-client').LibraryBatchRequest) =>
+    request<{ tasks: import('./library-client').LibraryTask[] }>('/api/library/tasks/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   /** 取消运行中/排队中的任务 */
   libraryCancelTask: (id: string) =>
     request<{ task: import('./library-client').LibraryTask }>(`/api/library/tasks/${encodeURIComponent(id)}`, {

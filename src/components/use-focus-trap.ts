@@ -12,8 +12,15 @@ const FOCUSABLE =
  *
  * @param active 是否处于打开状态（常驻挂载的弹窗传 true 即可）
  * @param containerRef 弹窗面板的 ref（需可聚焦：加 tabIndex={-1}）
+ * @param options.paused 临时挂起：上层又打开了另一个弹窗时传 true，本弹窗暂停 Tab 圈闭，
+ *   让焦点交给上层弹窗；不会触发「关闭时归还焦点」逻辑（恢复后焦点仍在原处）。
  */
-export function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElement | null>) {
+export function useFocusTrap(
+  active: boolean,
+  containerRef: RefObject<HTMLElement | null>,
+  options?: { paused?: boolean }
+) {
+  const paused = Boolean(options?.paused);
   const restoreRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -31,7 +38,7 @@ export function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElemen
   }, [active, containerRef]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || paused) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Tab') return;
       const panel = containerRef.current;
@@ -59,5 +66,5 @@ export function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElemen
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [active, containerRef]);
+  }, [active, containerRef, paused]);
 }

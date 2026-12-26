@@ -99,6 +99,29 @@ export interface CreateLibraryTaskRequest {
   meta?: LibrarySourceMeta;
 }
 
+/** 批量入库（一次入库整部剧集/综艺的多集）中单集的条目 */
+export interface LibraryBatchEpisode {
+  /** 集号，从 1 开始 */
+  episode: number;
+  /** 该集播放地址（m3u8 或 mp4 直链） */
+  url: string;
+  /** 可选集标题（批量入库一般不传，由 NFO 自动生成「第N集」） */
+  episodeTitle?: string;
+}
+
+/** 批量创建任务请求体：公共字段（类型/片名/年份/季/元数据）+ episodes 列表 */
+export interface CreateLibraryBatchRequest {
+  kind: Exclude<LibraryKind, 'movie'>;
+  title: string;
+  year?: string;
+  season?: number;
+  episodes: LibraryBatchEpisode[];
+  meta?: LibrarySourceMeta;
+}
+
+/** 单次批量入库的集数上限（与任务列表 200 条上限保持一致，避免一次入队把队列挤爆） */
+export const MAX_LIBRARY_BATCH_EPISODES = 200;
+
 export interface LibraryStatusResponse {
   configured: boolean;
   enabled: boolean;

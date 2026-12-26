@@ -87,7 +87,7 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
         )}
         {loaded && tasks.length === 0 && !error && (
           <div className="py-10 text-center text-sm text-faint">
-            暂无入库任务。在播放页点击「入库」开始。
+            暂无入库任务。在播放页或详情页点击「入库」开始。
           </div>
         )}
         {tasks.map((t) => (

@@ -15,9 +15,10 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { Icon } from './icon';
+import { LibraryDialog } from './library-dialog';
 
 /**
- * 详情弹窗：剧集列表 + 排序 + 复制链接。
+ * 详情弹窗：剧集列表 + 排序 + 复制链接 + 入库到 Jellyfin 媒体库（可一次性入库整部）。
  * 剧集点击 → /watch 路由（URL 携带定位参数，可分享、可后退）。
  */
 
@@ -30,11 +31,18 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   const [error, setError] = useState('');
   const [reversed, setReversed] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  // 打开时把焦点移入弹窗、Tab 圈闭在弹窗内、关闭后归还焦点
-  useFocusTrap(Boolean(item), panelRef);
+  // 打开时把焦点移入弹窗、Tab 圈闭在弹窗内、关闭后归还焦点；
+  // 入库弹窗打开期间挂起（焦点交给上层弹窗），避免两个弹窗互相抢焦点
+  useFocusTrap(Boolean(item), panelRef, { paused: libraryOpen });
+
+  // 关闭/切换条目时收起入库弹窗，避免残留状态套到下一条片子上
+  useEffect(() => {
+    setLibraryOpen(false);
+  }, [item]);
 
   useEffect(() => setPosterFailed(false), [item?.pic, store.imageProxyMode, store.customImageProxy]);
 
@@ -82,11 +90,12 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   useEffect(() => {
     if (!item) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      // 入库弹窗叠在详情弹窗之上：Esc 只关上层弹窗，不连带关掉详情
+      if (e.key === 'Escape' && !libraryOpen) onClose();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [item, onClose]);
+  }, [item, onClose, libraryOpen]);
 
   if (!item) return null;
 
@@ -129,7 +138,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
     <div
       className="fixed inset-0 z-[60] flex items-end sm:items-start justify-center sm:overflow-y-auto bg-black/80 sm:py-10 px-0 sm:px-4 animate-fade-in"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !libraryOpen) onClose();
       }}
     >
       <div
@@ -214,9 +223,19 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                       </button>
                       <span className="text-sm text-faint">共 {episodes.length} 集</span>
                     </div>
-                    <button className="btn-primary btn-sm" onClick={copyLinks}>
-                      复制链接
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        className="btn-ghost btn-sm"
+                        onClick={() => setLibraryOpen(true)}
+                        title="把整部下载到 Jellyfin 媒体库（可选择仅入库一集或全部集）"
+                      >
+                        <Icon name="archive" className="w-3.5 h-3.5" />
+                        入库
+                      </button>
+                      <button className="btn-primary btn-sm" onClick={copyLinks}>
+                        复制链接
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-7 gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1">
                     {episodes.map((_, i) => {
@@ -244,6 +263,36 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
           )}
         </div>
       </div>
+
+      {/* 入库弹窗（层级 z-[75] 高于本弹窗 z-[60]）：
+          详情页入口默认选「全部集」，提交后收起详情并弹出入库任务抽屉 */}
+      <LibraryDialog
+        open={libraryOpen && Boolean(detail) && episodes.length > 0}
+        onClose={() => setLibraryOpen(false)}
+        defaultTitle={item.name}
+        defaultYear={info?.year}
+        defaultEpisode={0}
+        episodeCount={detail?.episodes.length ?? 0}
+        url={detail?.episodes[0] ?? ''}
+        // 入库弹窗的「集号」对应原始详情顺序（不随倒序排列变化），这里必须传 detail.episodes
+        episodes={detail?.episodes}
+        defaultScope="all"
+        meta={{
+          cover: info?.cover ?? item.pic,
+          desc: info?.desc,
+          typeName: info?.typeName,
+          area: info?.area,
+          director: info?.director,
+          actor: info?.actor,
+          remarks: info?.remarks,
+          sourceName: info?.sourceName ?? item.sourceName,
+        }}
+        onSuccess={() => {
+          // 入库任务抽屉（Drawer）层级 z-50 低于本弹窗 z-60：不收起详情会看不到任务抽屉
+          setLibraryOpen(false);
+          onClose();
+        }}
+      />
     </div>
   );
 }

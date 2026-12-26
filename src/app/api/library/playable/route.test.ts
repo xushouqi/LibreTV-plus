@@ -141,6 +141,20 @@ describe('POST /api/library/playable', () => {
     expect(((await res2.json()) as { active: boolean }).active).toBe(false);
   });
 
+  it('兼容人工整理的旧目录：任意子目录（无 Season NN）只要文件名带 SxxExx 也能命中', async () => {
+    const rel = 'tv/安娜/8集版/Anna.Directors.Cut.S01E01.Episode.1.1080p.mp4';
+    const abs = path.join(root, rel);
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await fsp.writeFile(abs, 'FAKE', 'utf8');
+    const res = await POST(
+      req({ titles: ['安娜'], season: 1, episodes: [{ episode: 1 }, { episode: 2 }] })
+    );
+    const data = (await res.json()) as { byEpisode: Record<string, string>; matched: number };
+    expect(data.matched).toBe(1);
+    expect(decodeURIComponent(data.byEpisode['1'])).toContain(rel);
+    expect(data.byEpisode['2']).toBeUndefined();
+  });
+
   it('缺 titles / 非法 JSON → 400', async () => {
     expect((await POST(req({ episodes: [1] }))).status).toBe(400);
     const bad = new Request('http://localhost/api/library/playable', {

@@ -14,6 +14,9 @@ import type { LibraryKind } from './library-types';
  *   movies/<片名 (年份)>/<片名 (年份)>.mp4
  *   tv/<剧名 (年份)>/Season NN/<剧名 (年份)> - SxxExx.mp4
  *   variety/<节目名 (年份)>/Season NN/<节目名 (年份)> - SxxExx.mp4
+ *
+ * 人工整理的旧目录也要能用：剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`），
+ * 只要 mp4 文件名里带 SxxExx 就能识别季集（没有 Season NN 时季号取文件名里的）。
  */
 
 export interface LibraryIndexEntry {
@@ -94,32 +97,44 @@ async function scanLibrary(root: string): Promise<LibraryIndexEntry[]> {
     }
   }
 
-  // —— 剧集 / 综艺：tv|variety/<片名 (年份)>/Season NN/<文件> - SxxExx.mp4 ——
+  // —— 剧集 / 综艺：tv|variety/<片名 (年份)>/[任意子目录/]文件 SxxExx.mp4 ——
   for (const kind of ['tv', 'variety'] as const) {
     for (const show of await readDirSafe(path.join(root, kind))) {
       if (!show.isDirectory() || show.name.startsWith('.')) continue;
       const showDir = path.join(root, kind, show.name);
-      for (const sub of await readDirSafe(showDir)) {
-        if (!sub.isDirectory() || sub.name.startsWith('.')) continue;
-        const seasonMatch = /^Season\s*(\d{1,3})$/i.exec(sub.name);
-        if (!seasonMatch) continue;
-        const seasonDir = path.join(showDir, sub.name);
-        for (const file of await readDirSafe(seasonDir)) {
-          if (!file.isFile() || file.name.startsWith('.') || !/\.mp4$/i.test(file.name)) continue;
-          const epMatch = EPISODE_RE.exec(file.name);
-          if (!epMatch) continue;
-          const stat = await fsp.stat(path.join(seasonDir, file.name)).catch(() => null);
-          if (!stat?.isFile()) continue;
-          entries.push({
-            kind,
-            showName: show.name,
-            baseName: baseNameOfShowDir(show.name),
-            season: Number(epMatch[1]) || Number(seasonMatch[1]) || 1,
-            episode: Number(epMatch[2]) || 0,
-            outputPath: `${kind}/${show.name}/${sub.name}/${file.name}`,
-            size: stat.size,
-          });
+      // 递归收集该剧下的 mp4（限 4 层，避免深目录拖慢扫描）
+      const files: Array<{ relDir: string; name: string; abs: string }> = [];
+      const walk = async (dir: string, relDir: string, depth: number): Promise<void> => {
+        for (const item of await readDirSafe(dir)) {
+          if (item.name.startsWith('.')) continue;
+          const abs = path.join(dir, item.name);
+          if (item.isDirectory()) {
+            if (depth < 4) await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
+          } else if (item.isFile() && /\.mp4$/i.test(item.name)) {
+            files.push({ relDir, name: item.name, abs });
+          }
         }
+      };
+      await walk(showDir, '', 0);
+      for (const f of files) {
+        const epMatch = EPISODE_RE.exec(f.name);
+        if (!epMatch) continue;
+        const stat = await fsp.stat(f.abs).catch(() => null);
+        if (!stat?.isFile()) continue;
+        // 季号优先取文件名（S01E01），其次取子目录名里的 Season NN
+        const seasonFromDir = f.relDir
+          .split('/')
+          .map((seg) => /^Season\s*(\d{1,3})$/i.exec(seg))
+          .find(Boolean);
+        entries.push({
+          kind,
+          showName: show.name,
+          baseName: baseNameOfShowDir(show.name),
+          season: Number(epMatch[1]) || (seasonFromDir ? Number(seasonFromDir[1]) : 1) || 1,
+          episode: Number(epMatch[2]) || 0,
+          outputPath: `${kind}/${show.name}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
+          size: stat.size,
+        });
       }
     }
   }

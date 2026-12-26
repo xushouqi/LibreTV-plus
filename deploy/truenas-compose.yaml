@@ -1,0 +1,49 @@
+# TrueNAS SCALE 24.10 自定义应用（Apps → Discover → Install via YAML）
+#
+# 部署前按操作单准备：
+#   1) 数据集 nas/libretv 挂载到 /mnt/nas/libretv（属主 568:568）
+#   2) /mnt/nas/media/variety 目录（属主 568:568，ACL 继承同 movies/tv）
+#   3) Jellyfin 后台生成 API Key，填入 JELLYFIN_API_KEY
+#   4) 镜像：在能构建 Docker 的机器上 docker build -t libretv-nas:2.25.0 . 后
+#      docker save | 导入 NAS，或推送到你的 registry 后改 image 字段。
+#
+# 说明：
+#   - 媒体库根 /mnt/nas/media 同时挂给 LibreTV(/media 可读写) 与 Jellyfin(/media 只读)，
+#     Jellyfin 侧路径前缀同为 /media，故 LIBRARY_JELLYFIN_ROOT=/media。
+#   - 临时目录用 /media/.libretv-tmp（与最终目录同卷）保证 rename 原子。
+#   - 容器以 568:568（TrueNAS apps 用户）运行，与宿主目录属主一致，无需改 ACL。
+#   - 内存上限 768MB：8GB NAS 上 Jellyfin 限 4GB、Nextcloud 3GB，需留余量。
+
+services:
+  libretv:
+    image: libretv-nas:2.25.0
+    container_name: libretv
+    restart: unless-stopped
+    user: "568:568"
+    ports:
+      - "30080:8080"
+    mem_limit: 768m
+    memswap_limit: 768m
+    environment:
+      # —— 访问密码（沿用云端旧服务的密码，APK 与用户不用改）——
+      - PASSWORD=906906
+      - PROXY_SECRET=93c05ca0fe19b0b0a45379d56fc0a4f23f2a36b3790d9d8d
+      - REQUEST_TIMEOUT=5000
+      - MAX_RETRIES=0
+      # —— 预置点播源（照搬云端 .env）——
+      - DEFAULT_SOURCES=[{"name":"量子资源","url":"https://lzizy.net/api.php/provide/vod"},{"name":"360资源","url":"https://360zy.com/api.php/provide/vod"},{"name":"红牛资源","url":"https://www.hongniuzy2.com/api.php/provide/vod"},{"name":"无尽资源","url":"https://api.wujinapi.com/api.php/provide/vod"},{"name":"非凡资源","url":"https://api.ffzyapi.com/api.php/provide/vod"},{"name":"魔都资源","url":"https://www.mdzyapi.com/api.php/provide/vod"}]
+      - DEFAULT_LIVE_SOURCES=[{"name":"zbds 国内直播","url":"https://live.zbds.top/tv/iptv4.m3u"},{"name":"iptv-org 中国","url":"https://iptv-org.github.io/iptv/countries/cn.m3u"},{"name":"iptv-org 中文","url":"https://iptv-org.github.io/iptv/languages/zho.m3u"}]
+      # —— 媒体库入库 ——
+      - LIBRARY_ROOT=/media
+      - LIBRARY_TMP_DIR=/media/.libretv-tmp
+      - LIBRARY_DATA_DIR=/data
+      - LIBRARY_CONCURRENCY=1
+      - LIBRARY_MIN_FREE_GB=50
+      # LibreTV 容器内 /media 与 Jellyfin 容器内 /media 前缀一致
+      - LIBRARY_JELLYFIN_ROOT=/media
+      # Jellyfin 12.4：内网直连（同一台 NAS 的 30013 端口）
+      - JELLYFIN_URL=http://192.168.1.78:30013
+      - JELLYFIN_API_KEY=REPLACE_WITH_JELLYFIN_API_KEY
+    volumes:
+      - /mnt/nas/media:/media
+      - /mnt/nas/libretv:/data

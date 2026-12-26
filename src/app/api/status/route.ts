@@ -6,6 +6,7 @@ import { getEnvLiveSources } from '@/lib/env-live-sources';
 import { getEnvSubscriptions } from '@/lib/env-subscriptions';
 import { getEnvRecommendSource } from '@/lib/env-recommend-source';
 import { getEnvImageMode } from '@/lib/env-image-mode';
+import { isLibraryEnabled } from '@/lib/library-config';
 
 export const runtime = 'nodejs';
 // 源列表可在后台热更新，不能被构建期静态化
@@ -38,5 +39,7 @@ export async function GET(req: Request) {
     defaultRecommendSource: getEnvRecommendSource() ?? null,
     // 部署者通过 DEFAULT_IMAGE_MODE 指定的封面图加载方式默认值（未配置时为 null）
     defaultImageMode: getEnvImageMode() ?? null,
+    // 服务端媒体库入库是否可用（部署者配置了 LIBRARY_ROOT）
+    libraryEnabled: isLibraryEnabled(),
   });
 }

@@ -7,6 +7,7 @@ import { ThemeToggle } from './theme';
 import { SourceManagerDrawer } from './source-manager';
 import { HistoryPanel } from './history-panel';
 import { requestShowDownloadManager } from './download-manager';
+import { requestShowLibraryManager } from '@/lib/library-client';
 import { Icon, type IconName } from './icon';
 import { SearchHistoryDropdown, useSearchHistory } from './search-history';
 import { cn } from '@/lib/utils';
@@ -117,6 +118,9 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
             <IconButton label="下载管理" onClick={requestShowDownloadManager}>
               <Icon name="download" />
             </IconButton>
+            <IconButton label="媒体库入库任务" onClick={requestShowLibraryManager}>
+              <Icon name="archive" />
+            </IconButton>
             <IconButton label="设置" onClick={() => setSettingsOpen(true)}>
               <Icon name="gear" />
             </IconButton>
@@ -175,6 +179,15 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
                 }}
               >
                 下载管理
+              </MenuAction>
+              <MenuAction
+                icon="archive"
+                onClick={() => {
+                  closeMenu();
+                  requestShowLibraryManager();
+                }}
+              >
+                入库任务
               </MenuAction>
             </div>
             <div className="mt-1.5 flex items-center justify-between rounded-lg bg-chip px-3 py-2">

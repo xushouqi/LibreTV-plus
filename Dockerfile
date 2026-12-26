@@ -26,6 +26,11 @@ COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
 
+# 媒体库入库：TrueNAS 上容器以 apps 用户 568:568 运行（宿主 /mnt/nas/media 属主亦为 568:568）。
+# 这里把 /app 归属改为 568，配合 compose 的 `user: "568:568"` 即可读写挂载卷；
+# 未指定 user 时仍由下方 USER nextjs 运行（nextjs 对 /app 保持只读可运行）。
+RUN chown -R 568:568 /app
+
 USER nextjs
 
 EXPOSE 8080

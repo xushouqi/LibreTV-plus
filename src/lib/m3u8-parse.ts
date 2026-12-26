@@ -41,6 +41,8 @@ export interface ParsedPlaylist {
   totalDuration: number;
   /** EXT-X-MEDIA-SEQUENCE（缺省 0）：KEY 无 IV 属性时，分片 IV = 该值 + 分片序号 */
   mediaSequence: number;
+  /** 出现 EXT-X-MAP：分片为 fMP4 片段而非 TS，mux.js 的 TS 转封装不适用 */
+  hasMap: boolean;
 }
 
 /** 解析深度上限（master → variant → media，正常不超过 2 层，防御异常源） */
@@ -100,24 +102,30 @@ function parseAesConf(line: string): AesConf | undefined {
 export interface ParseOptions {
   /** 剔除广告段（URL 特征的中插段 + 片头无特征插入段）；缺省 true */
   stripLeadAd?: boolean;
+  /**
+   * 自定义播放列表文本抓取器（服务端入库下载用：走 SSRF 校验与超时控制）。
+   * 未提供时沿用全局 fetch；失败时应抛错（错误文案即解析失败原因）。
+   */
+  fetchText?: (url: string) => Promise<string>;
 }
 
-/** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
-export async function parseM3u8Playlist(
-  url: string,
-  depth = 0,
-  preferredHeight?: number,
-  opts?: ParseOptions
-): Promise<ParsedPlaylist> {
-  if (depth > MAX_DEPTH) throw new Error(`m3u8 嵌套超过 ${MAX_DEPTH} 层`);
-  // 入参本身可能是本站根相对地址（代理形态），先锚成绝对地址再作为解析基址：
-  // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
-  // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
-  const base = makeAbsolute(url, documentBaseURI());
-  const res = await fetch(base, { headers: { Accept: '*/*' } });
+async function defaultFetchText(url: string): Promise<string> {
+  const res = await fetch(url, { headers: { Accept: '*/*' } });
   if (!res.ok) throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
+  return res.text();
+}
+
+/** 解析已在手的播放列表文本：master 递归选档，media 输出分片清单 */
+async function parsePlaylistText(
+  rawText: string,
+  base: string,
+  depth: number,
+  preferredHeight: number | undefined,
+  opts: ParseOptions | undefined
+): Promise<ParsedPlaylist> {
   // 剔除片头广告段要在统计时长/分片之前做，下载产物才不会带上广告
-  const text = opts?.stripLeadAd === false ? await res.text() : stripAdGroups(await res.text());
+  const text = opts?.stripLeadAd === false ? rawText : stripAdGroups(rawText);
+  const fetchText = opts?.fetchText ?? defaultFetchText;
 
   // —— master：收集变体，选档后递归 ——
   if (text.includes('#EXT-X-STREAM-INF')) {
@@ -147,14 +155,17 @@ export async function parseM3u8Playlist(
     }
     if (!variants.length) throw new Error('master m3u8 未解析到可用档位');
     const chosen = pickVariant(variants, preferredHeight);
-    const inner = await parseM3u8Playlist(chosen.url, depth + 1, preferredHeight, opts);
+    if (depth + 1 > MAX_DEPTH) throw new Error(`m3u8 嵌套超过 ${MAX_DEPTH} 层`);
+    const innerText = await fetchText(chosen.url);
+    const inner = await parsePlaylistText(innerText, chosen.url, depth + 1, preferredHeight, opts);
     return { ...inner, variants };
   }
 
-  // —— media：分片 / 时长 / AES / BYTERANGE ——
+  // —— media：分片 / 时长 / AES / BYTERANGE / MAP ——
   const segments: ParsedSegment[] = [];
   let aesConf: AesConf | undefined;
   let byterange = false;
+  let hasMap = false;
   let pendingDuration = 0;
   const mediaSequence = parseInt(text.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1] || '0', 10) || 0;
   for (const raw of text.split('\n')) {
@@ -167,6 +178,10 @@ export async function parseM3u8Playlist(
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
       byterange = true;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MAP:')) {
+      hasMap = true;
       continue;
     }
     if (line.startsWith('#EXTINF:')) {
@@ -182,7 +197,39 @@ export async function parseM3u8Playlist(
     segments,
     aesConf,
     byterange,
+    hasMap,
     totalDuration: segments.reduce((sum, s) => sum + s.duration, 0),
     mediaSequence,
   };
+}
+
+/** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
+export async function parseM3u8Playlist(
+  url: string,
+  depth = 0,
+  preferredHeight?: number,
+  opts?: ParseOptions
+): Promise<ParsedPlaylist> {
+  if (depth > MAX_DEPTH) throw new Error(`m3u8 嵌套超过 ${MAX_DEPTH} 层`);
+  // 入参本身可能是本站根相对地址（代理形态），先锚成绝对地址再作为解析基址：
+  // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
+  // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
+  const base = makeAbsolute(url, documentBaseURI());
+  const fetchText = opts?.fetchText ?? defaultFetchText;
+  const rawText = await fetchText(base);
+  return parsePlaylistText(rawText, base, depth, preferredHeight, opts);
+}
+
+/**
+ * 用已在手的文本解析播放列表（服务端入库下载：URL 不一定以 .m3u8 结尾，
+ * 先抓一次响应按内容识别类型，避免重复请求）。
+ */
+export async function parseM3u8FromText(
+  rawText: string,
+  baseUrl: string,
+  preferredHeight?: number,
+  opts?: ParseOptions
+): Promise<ParsedPlaylist> {
+  const base = makeAbsolute(baseUrl, documentBaseURI());
+  return parsePlaylistText(rawText, base, 0, preferredHeight, opts);
 }

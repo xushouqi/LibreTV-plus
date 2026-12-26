@@ -251,6 +251,47 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /** —— 媒体库入库（服务端下载到 Jellyfin 媒体库） —— */
+
+  libraryStatus: (checkJellyfin = false) =>
+    request<import('./library-client').LibraryStatus>(
+      `/api/library/status${checkJellyfin ? '?checkJellyfin=1' : ''}`
+    ),
+
+  /** 测试 Jellyfin 连接（服务端调 /System/Info 与 /Library/VirtualFolders） */
+  libraryTestJellyfin: () =>
+    request<{ ok: boolean; serverName?: string; version?: string; virtualFolders?: string[]; error?: string }>(
+      '/api/library/status',
+      { method: 'POST' }
+    ),
+
+  libraryTasks: () => request<{ tasks: import('./library-client').LibraryTask[] }>('/api/library/tasks'),
+
+  libraryCreateTask: (payload: import('./library-client').LibraryTaskRequest) =>
+    request<{ task: import('./library-client').LibraryTask }>('/api/library/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  /** 取消运行中/排队中的任务 */
+  libraryCancelTask: (id: string) =>
+    request<{ task: import('./library-client').LibraryTask }>(`/api/library/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  /** 删除任务记录 */
+  libraryPurgeTask: (id: string) =>
+    request<{ success: boolean }>(`/api/library/tasks/${encodeURIComponent(id)}?purge=1`, {
+      method: 'DELETE',
+    }),
+
+  libraryRetryTask: (id: string) =>
+    request<{ task: import('./library-client').LibraryTask }>(
+      `/api/library/tasks/${encodeURIComponent(id)}/retry`,
+      { method: 'POST' }
+    ),
+
   /** —— 服务端预置源（热更新，对所有访问者生效） —— */
 
   /** 读取服务端当前生效的源 + 存储位置与来源（热更新文件 / .env） */

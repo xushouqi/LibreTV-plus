@@ -1,6 +1,9 @@
 import { isProxiedUri, PROXY_BASE } from './m3u8';
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
+import { decryptSegment } from './hls-crypto';
+
+export { decryptSegment };
 
 /**
  * 整集离线下载：
@@ -133,37 +136,6 @@ async function fetchSegmentWithRetry(
     }
   }
   throw new Error(`分片 ${index} 下载失败（已重试 ${MAX_SEGMENT_RETRIES} 次）`);
-}
-
-/**
- * HLS AES-128 分片解密（AES-CBC / PKCS7）。
- * IV 规则（RFC 8216 §4.3.2.4）：KEY 带IV 属性时全部分片共用；**无 IV 属性时
- * IV = 分片的媒体序列号（16 字节大端）**，逐分片递增——恒用零向量会导致
- * 首片恰好正确、后续全部解密失败。
- */
-function ivForSegment(mediaSequence: number, segmentIndexZeroBased: number): Uint8Array {
-  const seq = BigInt(mediaSequence + segmentIndexZeroBased);
-  const iv = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    iv[15 - i] = Number((seq >> BigInt(8 * i)) & 0xffn);
-  }
-  return iv;
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  return Uint8Array.from(hex.padStart(32, '0').slice(0, 32).match(/.{2}/g)!.map((h) => parseInt(h, 16)));
-}
-
-export async function decryptSegment(
-  data: ArrayBuffer,
-  key: BufferSource,
-  ivHex: string | undefined,
-  mediaSequence: number,
-  segmentIndexZeroBased: number
-): Promise<ArrayBuffer> {
-  const iv = ivHex ? hexToBytes(ivHex) : ivForSegment(mediaSequence, segmentIndexZeroBased);
-  const cryptoKey = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
-  return crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv as BufferSource }, cryptoKey, data);
 }
 
 export interface DownloadJobOptions {

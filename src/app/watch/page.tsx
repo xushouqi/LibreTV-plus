@@ -28,6 +28,7 @@ import {
 import type { PlayerSkipApi } from '@/components/player-shell';
 import { useToast } from '@/components/toast';
 import { enqueueDownload } from '@/components/download-manager';
+import { LibraryDialog } from '@/components/library-dialog';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
@@ -70,6 +71,7 @@ function WatchContent() {
 
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
   const playerApiRef = useRef<PlayerSkipApi | null>(null);
@@ -318,6 +320,17 @@ function WatchContent() {
               <span className="hidden sm:inline">下载本集</span>
               <span className="sr-only sm:hidden">下载本集</span>
             </button>
+            <button
+              className="btn-ghost btn-sm"
+              disabled={!currentUrl}
+              onClick={() => setLibraryOpen(true)}
+              title="把当前这一集下载到 Jellyfin 媒体库"
+            >
+              {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
+              <Icon name="archive" className="w-4 h-4 sm:hidden" />
+              <span className="hidden sm:inline">入库</span>
+              <span className="sr-only sm:hidden">入库</span>
+            </button>
             <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
               切换资源
             </button>
@@ -495,6 +508,26 @@ function WatchContent() {
           onClose={() => setSwitchOpen(false)}
         />
       )}
+
+      <LibraryDialog
+        open={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        defaultTitle={videoTitle}
+        defaultYear={detailQuery.data?.videoInfo?.year}
+        defaultEpisode={currentIndex}
+        episodeCount={episodes.length}
+        url={currentUrl}
+        meta={{
+          cover: detailQuery.data?.videoInfo?.cover,
+          desc: detailQuery.data?.videoInfo?.desc,
+          typeName: detailQuery.data?.videoInfo?.typeName,
+          area: detailQuery.data?.videoInfo?.area,
+          director: detailQuery.data?.videoInfo?.director,
+          actor: detailQuery.data?.videoInfo?.actor,
+          remarks: detailQuery.data?.videoInfo?.remarks,
+          sourceName: detailQuery.data?.videoInfo?.sourceName,
+        }}
+      />
     </div>
   );
 }

@@ -110,7 +110,101 @@ describe('buildLibraryBrowse', () => {
 
     const deep = byPath.get('movies/漫威宇宙电影系列合集/漫威纪录片/《传奇》/S01E01：旺达.mp4')!;
     expect(deep.folder).toBe('漫威宇宙电影系列合集/漫威纪录片/《传奇》');
-    expect(deep.title).toBe('漫威宇宙电影系列合集');
+    // 合集目录里的影片：片名从文件名解析，不能用集合目录名（此前 50 部全叫「漫威宇宙电影系列合集」）
+    expect(deep.title).toBe('旺达');
+  });
+
+  it('合集目录：每部电影用自己的文件名作片名（不再统一成集合目录名）', async () => {
+    const entries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'movie',
+        showName: '漫威宇宙电影系列合集',
+        baseName: '漫威宇宙电影系列合集',
+        outputPath: 'movies/漫威宇宙电影系列合集/第3阶段 无限传奇/22.复仇者联盟：终局之战.Avengers：Endgame.2019.酷漫译制.mp4',
+      }),
+      entry({
+        kind: 'movie',
+        showName: '漫威宇宙电影系列合集',
+        baseName: '漫威宇宙电影系列合集',
+        outputPath: 'movies/漫威宇宙电影系列合集/第1阶段 无限传奇/01.钢铁侠.Iron Man.2008.mp4',
+      }),
+      // 合集根目录直接放片（1 层目录，但顶层是合集名）
+      entry({
+        kind: 'movie',
+        showName: '漫威宇宙电影系列合集',
+        baseName: '漫威宇宙电影系列合集',
+        outputPath: 'movies/漫威宇宙电影系列合集/雷霆特工队.Thunderbolts.2025.1080p中英字幕.mp4',
+      }),
+    ];
+    const res = await buildLibraryBrowse({ tasks: [], entries, posters: [], resolveAbs, readNfo });
+    const byPath = new Map(res.items.map((i) => [i.episodes[0].outputPath, i]));
+    const endgame = byPath.get(
+      'movies/漫威宇宙电影系列合集/第3阶段 无限传奇/22.复仇者联盟：终局之战.Avengers：Endgame.2019.酷漫译制.mp4'
+    )!;
+    expect(endgame.title).toBe('复仇者联盟：终局之战');
+    expect(endgame.year).toBe('2019');
+    expect(endgame.folder).toBe('漫威宇宙电影系列合集/第3阶段 无限传奇');
+
+    const ironman = byPath.get('movies/漫威宇宙电影系列合集/第1阶段 无限传奇/01.钢铁侠.Iron Man.2008.mp4')!;
+    expect(ironman.title).toBe('钢铁侠');
+    expect(ironman.year).toBe('2008');
+
+    const rootMovie = byPath.get('movies/漫威宇宙电影系列合集/雷霆特工队.Thunderbolts.2025.1080p中英字幕.mp4')!;
+    expect(rootMovie.title).toBe('雷霆特工队');
+    expect(rootMovie.year).toBe('2025');
+  });
+
+  it('电影文件名解析：序号/清晰度/字幕组被清掉，片名内部间隔号保留', async () => {
+    const entries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'movie',
+        outputPath: 'movies/漫威宇宙电影系列合集/第2阶段 无限传奇/09.美国队长：冬日战士.Captain America：The Winter Soldier.2014.mp4',
+      }),
+      entry({
+        kind: 'movie',
+        outputPath: 'movies/The.Housemaid.2025.1080p.远鉴字幕组.mp4',
+      }),
+      entry({
+        kind: 'movie',
+        outputPath: 'movies/漫威宇宙电影系列合集/第5阶段 多元宇宙传奇/35.美国队长4：新世界秩序.4K.中文字幕.mp4',
+      }),
+    ];
+    const res = await buildLibraryBrowse({ tasks: [], entries, posters: [], resolveAbs, readNfo });
+    const byPath = new Map(res.items.map((i) => [i.episodes[0].outputPath, i]));
+    expect(byPath.get('movies/漫威宇宙电影系列合集/第2阶段 无限传奇/09.美国队长：冬日战士.Captain America：The Winter Soldier.2014.mp4')!.title).toBe(
+      '美国队长：冬日战士'
+    );
+    expect(byPath.get('movies/The.Housemaid.2025.1080p.远鉴字幕组.mp4')!.title).toBe('The Housemaid');
+    expect(byPath.get('movies/The.Housemaid.2025.1080p.远鉴字幕组.mp4')!.year).toBe('2025');
+    expect(byPath.get('movies/漫威宇宙电影系列合集/第5阶段 多元宇宙传奇/35.美国队长4：新世界秩序.4K.中文字幕.mp4')!.title).toBe(
+      '美国队长4：新世界秩序'
+    );
+  });
+
+  it('任务记录的片名优先于文件名解析（入库时用户确认过的片名）', async () => {
+    const tasks: LibraryTask[] = [
+      task({
+        id: 'm2',
+        kind: 'movie',
+        title: '我确认过的片名',
+        year: '2025',
+        outputPath: 'movies/漫威宇宙电影系列合集/第5阶段 多元宇宙传奇/36.雷霆特攻队.Thunderbolts.2025.1080p中英字幕.mp4',
+        finishedAt: 100,
+      }),
+    ];
+    const res = await buildLibraryBrowse({
+      tasks,
+      entries: [
+        entry({
+          kind: 'movie',
+          outputPath: 'movies/漫威宇宙电影系列合集/第5阶段 多元宇宙传奇/36.雷霆特攻队.Thunderbolts.2025.1080p中英字幕.mp4',
+        }),
+      ],
+      posters: [],
+      resolveAbs,
+      readNfo,
+    });
+    expect(res.items[0].title).toBe('我确认过的片名');
   });
 
   it('剧集/综艺：按剧聚合并集号排序，任务记录提供原标题/元数据/封面，目录扫描提供手动文件', async () => {

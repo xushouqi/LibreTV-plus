@@ -9,6 +9,7 @@
 import { baseNameOfShowDir, type LibraryIndexEntry } from './library-index';
 import { isLibraryPosterFileName } from './library-file';
 import { libraryFileUrl, libraryPosterUrl } from './library-match';
+import { parseMovieFileName, resolveMovieFolder } from './library-movie-title';
 import { sanitizeName } from './library-naming';
 import type { ParsedNfo } from './library-nfo-read';
 import type {
@@ -202,28 +203,41 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
     if (e.kind === 'movie') {
       const relDir = dirOf(e.outputPath); // movies/<...>（顶层散文件为空串）
       const innerDir = relDir.replace(/^movies\/?/i, ''); // 相对 movies 的目录
+      const plan = resolveMovieFolder(innerDir);
       const topDir = innerDir.split('/')[0] || '';
-      // NFO：影片目录下的 movie.nfo，其次与视频同名的 .nfo
-      const nfoCandidates = [
-        relDir ? `${relDir}/movie.nfo` : '',
-        e.outputPath.replace(/\.mp4$/i, '.nfo'),
-      ].filter(Boolean);
+      // 文件名是电影片名的最可靠来源（合集目录里的顶层目录是集合名，不能当片名）
+      const fromFile = parseMovieFileName(e.outputPath.split('/').pop() || e.outputPath);
+      // 顶层单片目录（movies/盗梦空间 (2010)/），目录名可作片名回退
+      const fromDir = !plan.collection && topDir ? splitTitleYear(topDir) : null;
+      // NFO：影片目录下的 movie.nfo，其次与视频同名的 .nfo（合集场景优先用同名 nfo）
+      const nfoCandidates = plan.collection
+        ? [e.outputPath.replace(/\.mp4$/i, '.nfo'), relDir ? `${relDir}/movie.nfo` : '']
+        : [relDir ? `${relDir}/movie.nfo` : '', e.outputPath.replace(/\.mp4$/i, '.nfo')];
       let nfo: ParsedNfo | null = null;
-      for (const rel of nfoCandidates) {
+      for (const rel of nfoCandidates.filter(Boolean)) {
         const abs = resolveAbs(rel);
         if (!abs) continue;
         nfo = await readNfo(abs);
         if (nfo) break;
       }
 
-      const fromDir = topDir ? splitTitleYear(topDir) : null;
       const rawFileTitle = cleanMovieFileName(e.outputPath);
+      // 标题优先级：任务记录（用户入库时确认过的片名）→ 文件名解析 → 目录名 → NFO → 原文件名
+      // 合集场景下目录名是集合名，直接跳过不用
       const title =
-        task?.title?.trim() || nfo?.title || fromDir?.base || rawFileTitle || fileBaseName(e.outputPath);
+        task?.title?.trim() ||
+        (!plan.collection ? nfo?.title : undefined) ||
+        fromFile.title ||
+        fromDir?.base ||
+        nfo?.title ||
+        rawFileTitle ||
+        fileBaseName(e.outputPath);
       const year =
         task?.year ||
-        nfo?.year ||
+        fromFile.year ||
+        (!plan.collection ? nfo?.year : undefined) ||
         fromDir?.year ||
+        nfo?.year ||
         /(?:19|20)\d{2}/.exec(rawFileTitle)?.[0] ||
         undefined;
       const localPoster =

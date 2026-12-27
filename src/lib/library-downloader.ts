@@ -16,9 +16,10 @@ import { fetchWithSafeRedirects } from './fetch-utils';
  * 但保存目标换成磁盘文件流：
  *   - 全程流式写盘，不把整集聚合进内存（容器内存上限 768MB）；
  *   - 每个上游请求（清单/key/分片/直链）都先过 SSRF 校验并逐跳校验重定向；
- *   - HLS 支持**分片级断点续传**：解密后的 TS 分片按序号缓存到分段缓存目录，
- *     重试/进程重启后已落盘的分片直接跳过，不再整集重下（见 resolveSegmentCache）。
- *     缓存目录与输出同盘，由任务层（library-service）负责生命周期管理。
+ *   - HLS 支持**分片级断点续传**：解密后的 TS 分片按「分片 URL 的 sha1」缓存到分段缓存目录
+ *     （`<sha1>.seg`），重试/进程重启后已落盘的分片直接跳过，不再整集重下。
+ *     不能按清单下标或整份清单指纹缓存：实测 360 源每次拉清单都会随机插入/移动明文广告段，
+ *     下标会漂移、清单指纹每次都变。缓存目录与输出同盘，由任务层（library-service）负责生命周期管理。
  */
 
 export interface ServerDownloadProgress {
@@ -37,8 +38,9 @@ export interface ServerDownloadOptions {
   onProgress?: (p: ServerDownloadProgress) => void;
   /**
    * 分段缓存目录（分片级断点续传）。缺省为 `<outputFile>.segs`。
-   * 目录里是「解密后」的 TS 分片 `000000.ts`、`000001.ts`…，外加 `meta.json` 指纹；
-   * 指纹（播放列表 URL 哈希 + 分片总数 + 各分片 URL 哈希）不一致时视为换源，整目录作废重下。
+   * 目录里是「解密后」的 TS 分片，文件名 = 分片 URL 的哈希（`<sha1>.seg`）。
+   * 必须按分片 URL 索引而不是按下标：实测 360 源每次拉清单都会随机插入明文广告段，
+   * 下标会漂移，按 URL 哈希才能跨重试复用（详见 segmentCacheKey 注释）。
    */
   segmentCacheDir?: string;
 }
@@ -46,59 +48,38 @@ export interface ServerDownloadOptions {
 const MAX_SEGMENT_RETRIES = 3;
 const PROBE_TIMEOUT_MS = 20_000;
 
-/** 分段缓存元信息文件名 */
-const SEGMENT_CACHE_META = 'meta.json';
-
-/** 分段缓存指纹：播放列表 URL + 分片数 + 各分片 URL（含 key URI 与 IV）的哈希，防换源后误用旧分片 */
-function segmentCacheFingerprint(url: string, segments: Array<{ url: string; key?: { uri: string; iv?: string } }>): string {
-  const h = crypto.createHash('sha256');
-  h.update(url);
-  h.update('\n');
-  for (const s of segments) {
-    h.update(s.url);
-    h.update('|');
-    h.update(s.key?.uri || '');
-    h.update('|');
-    h.update(s.key?.iv || '');
-    h.update('\n');
-  }
-  return h.digest('hex');
-}
-
 /**
- * 准备分段缓存目录：存在且指纹一致则复用（返回已缓存的分片数），
- * 否则清空重建。返回 `{ dir, metaOk, cached }`，调用方据此决定起始分片。
+ * 分片级缓存：**按分片 URL 哈希**索引（不是按清单下标）。
+ * 实测 360 资源每次拉清单都会随机插入/移动 METHOD=NONE 明文广告段
+ * （同一 URL 连拉 3 次得到 3 份不同清单，分片数 1530 或 1534、广告位置各不相同），
+ * 按整份清单指纹或按下标缓存都会在重试时整目录失效。按「分片 URL」索引则
+ * 广告随机插入也不影响：已下载的正片 URL 不变，重试直接复用；
+ * 明文广告段会被 stripAdGroups 剔除，不会进入缓存。
  */
-async function prepareSegmentCache(
-  dir: string,
-  fingerprint: string,
-  total: number
-): Promise<{ reusable: boolean }> {
-  try {
-    const raw = await fsp.readFile(path.join(dir, SEGMENT_CACHE_META), 'utf8');
-    const meta = JSON.parse(raw) as { fingerprint?: string; total?: number };
-    if (meta.fingerprint === fingerprint && meta.total === total) return { reusable: true };
-  } catch { /* 没有元信息或损坏 → 重建 */ }
-  await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-  await fsp.mkdir(dir, { recursive: true });
-  await fsp.writeFile(
-    path.join(dir, SEGMENT_CACHE_META),
-    JSON.stringify({ fingerprint, total, createdAt: Date.now() }),
-    'utf8'
+function segmentCacheKey(segmentUrl: string, keyUri: string | undefined, iv: string | undefined): string {
+  return crypto.createHash('sha1').update(segmentUrl).update('|').update(keyUri || '').update('|').update(iv || '').digest('hex');
+}
+
+/** 缓存文件路径：按分片 URL 哈希命名，保证不同清单版本（广告位置变化）可以互相复用 */
+function segmentCacheFile(dir: string, key: string): string {
+  return path.join(dir, `${key}.seg`);
+}
+
+/** 清理不属于当前清单的旧缓存分片（换源/清单删段时避免目录无限增长） */
+async function pruneSegmentCache(dir: string, keepKeys: Set<string>): Promise<void> {
+  const entries = await fsp.readdir(dir).catch(() => [] as string[]);
+  await Promise.all(
+    entries
+      .filter((name) => name.endsWith('.seg') || name.endsWith('.seg.tmp'))
+      .filter((name) => !keepKeys.has(name.replace(/\.seg(\.tmp)?$/, '')))
+      .map((name) => fsp.rm(path.join(dir, name), { force: true }).catch(() => {}))
   );
-  return { reusable: false };
 }
 
-/** 分片缓存文件路径（6 位补零，字典序=数字序） */
-function segmentCacheFile(dir: string, indexOneBased: number): string {
-  return path.join(dir, `${String(indexOneBased).padStart(6, '0')}.ts`);
-}
-
-/** 读取已缓存分片；文件存在且非空即命中（写分片用 tmp+rename 原子落盘，不会出现半截文件） */
-async function readCachedSegment(dir: string, indexOneBased: number): Promise<Uint8Array | null> {
+/** 读取已缓存分片（解密后 TS）；文件存在且非空即命中（写分片用 tmp+rename 原子落盘，不会出现半截文件） */
+async function readCachedSegment(dir: string, key: string): Promise<Uint8Array | null> {
   try {
-    const file = segmentCacheFile(dir, indexOneBased);
-    const buf = await fsp.readFile(file);
+    const buf = await fsp.readFile(segmentCacheFile(dir, key));
     return buf.length > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null;
   } catch {
     return null;
@@ -106,8 +87,8 @@ async function readCachedSegment(dir: string, indexOneBased: number): Promise<Ui
 }
 
 /** 原子写入缓存分片：先写 .tmp 再 rename，崩溃/中断不会留下半截分片 */
-async function writeCachedSegment(dir: string, indexOneBased: number, data: Uint8Array): Promise<void> {
-  const file = segmentCacheFile(dir, indexOneBased);
+async function writeCachedSegment(dir: string, key: string, data: Uint8Array): Promise<void> {
+  const file = segmentCacheFile(dir, key);
   const tmp = `${file}.tmp`;
   await fsp.writeFile(tmp, data);
   await fsp.rename(tmp, file);
@@ -267,10 +248,12 @@ export async function downloadToFile(
   }
 
   // —— 分段缓存（分片级断点续传） ——
-  // 缓存里存的是「已解密」的 TS 分片：重试/重启后直接跳过已完成分片，不重下也不重解密。
+  // 缓存里存的是「已解密」的 TS 分片，按分片 URL 哈希索引（广告位置每次拉清单都可能变）。
   const segCacheDir = opts.segmentCacheDir || `${outputFile}.segs`;
-  const fingerprint = segmentCacheFingerprint(url, parsed.segments);
-  await prepareSegmentCache(segCacheDir, fingerprint, total);
+  await fsp.mkdir(segCacheDir, { recursive: true });
+  const segKeys = parsed.segments.map((seg) => segmentCacheKey(seg.url, seg.key?.uri, seg.key?.iv));
+  // 清掉不属于本次清单的旧缓存（换源/删段）；顺手清掉上次残留的 .tmp
+  await pruneSegmentCache(segCacheDir, new Set(segKeys));
 
   // —— 下载并流式转封装 ——
   // 临时文件必须 .mp4 结尾：mux.js 的 Transmuxer 不校验扩展名，但 mp4box 风格工具链按扩展名判断；
@@ -295,8 +278,9 @@ export async function downloadToFile(
     let reusedCount = 0;
     for (let i = 1; i <= total; i++) {
       const segment = parsed.segments[i - 1];
+      const segKey = segKeys[i - 1];
       // 已缓存（解密后）→ 直接复用，跳过下载与解密
-      let data: Uint8Array | null = await readCachedSegment(segCacheDir, i);
+      let data: Uint8Array | null = await readCachedSegment(segCacheDir, segKey);
       if (data) {
         reusedCount += 1;
       } else {
@@ -313,7 +297,7 @@ export async function downloadToFile(
           data = new Uint8Array(buffer);
         }
         // 先写缓存（原子 rename）再推送转封装：推送失败/进程被杀也能续传
-        await writeCachedSegment(segCacheDir, i, data);
+        await writeCachedSegment(segCacheDir, segKey, data);
       }
       if (signal?.aborted) throw new Error('任务已取消');
       await transmuxer.pushAndTransmux(data);

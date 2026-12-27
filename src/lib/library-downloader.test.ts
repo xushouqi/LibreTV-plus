@@ -145,9 +145,9 @@ describe('downloadToFile · HLS', () => {
     const files = await fsp.readdir(dir);
     expect(files.filter((f) => f.includes('.part'))).toEqual([]);
     expect(files.filter((f) => !f.endsWith('.segs'))).toEqual([]);
-    const cached = await fsp.readdir(`${out}.segs`);
-    expect(cached).toContain('000001.ts');
-    expect(cached).not.toContain('000002.ts');
+    // 缓存按分片 URL 的 sha1 命名（`<sha1>.seg`）：1 片成功落盘，第 2 片（404）未入缓存
+    const cached = (await fsp.readdir(`${out}.segs`)).filter((f) => f.endsWith('.seg'));
+    expect(cached).toHaveLength(1);
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
@@ -217,9 +217,11 @@ describe('downloadToFile · HLS', () => {
       downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, segmentTimeoutMs: 1000 })
     ).rejects.toThrow(/分片 2 下载失败/);
     expect(fetchCalls.filter((u) => u.endsWith('seg0.ts'))).toHaveLength(1);
-    // 缓存目录里有 1 片（解密后 TS）且无 .part 残留
+    // 缓存目录里有 1 片（解密后 TS，按 URL 哈希命名 `<sha1>.seg`）且无 .part 残留
     const segDir = `${out}.segs`;
-    expect(await fsp.readdir(segDir)).toEqual(expect.arrayContaining(['000001.ts', 'meta.json']));
+    const segFiles = (await fsp.readdir(segDir)).filter((f) => f.endsWith('.seg'));
+    expect(segFiles).toHaveLength(1);
+    expect(await fsp.readdir(segDir)).not.toContain('meta.json');
     expect((await fsp.readdir(dir)).filter((f) => f.includes('.part'))).toEqual([]);
 
     // 第二次：seg0 命中缓存不再请求，只下 seg1、seg2
@@ -241,13 +243,14 @@ describe('downloadToFile · HLS', () => {
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
-  it('分段缓存指纹不匹配（换源/清单变化）时整目录作废重下', async () => {
+  it('分段缓存按分片 URL 哈希索引：不属于当前清单的旧 .seg / .seg.tmp 被清理（prune），当前分片正常下载缓存', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
     const out = path.join(dir, 'video.mp4');
     const segDir = `${out}.segs`;
     await fsp.mkdir(segDir, { recursive: true });
-    await fsp.writeFile(path.join(segDir, '000001.ts'), Buffer.from('STALE'));
-    await fsp.writeFile(path.join(segDir, 'meta.json'), JSON.stringify({ fingerprint: 'old', total: 2 }));
+    // 模拟「换源/清单删段」后遗留的旧缓存分片与上次崩溃残留的 .tmp
+    await fsp.writeFile(path.join(segDir, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.seg'), Buffer.from('STALE'));
+    await fsp.writeFile(path.join(segDir, 'cafebabecafebabecafebabecafebabecafebabe.seg.tmp'), Buffer.from('PART'));
     const fetchCalls: string[] = [];
     vi.stubGlobal(
       'fetch',
@@ -258,10 +261,86 @@ describe('downloadToFile · HLS', () => {
       })
     );
     await downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out });
-    // 旧缓存分片作废 → 两个分片都重新请求
+    // 两个分片都真实下载（旧缓存不属于当前清单，不会误命中）
     expect(fetchCalls.filter((u) => u.endsWith('seg0.ts'))).toHaveLength(1);
     expect(fetchCalls.filter((u) => u.endsWith('seg1.ts'))).toHaveLength(1);
-    expect(await fsp.readFile(path.join(segDir, '000001.ts'), 'utf8')).not.toBe('STALE');
+    const entries = await fsp.readdir(segDir);
+    expect(entries).not.toContain('deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.seg');
+    expect(entries).not.toContain('cafebabecafebabecafebabecafebabecafebabe.seg.tmp');
+    expect(entries.filter((f) => f.endsWith('.seg'))).toHaveLength(2);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('清单每次随机插广告（360 源实测）：总段数与下标漂移，已缓存的正片仍按 URL 命中不重下', async () => {
+    // 360 源同一 URL 每次返回的清单都会随机插入/移动 METHOD=NONE 明文广告组：
+    // 旧实现按「整份清单指纹 + 下标」缓存，重试时指纹必然不同 → 整目录作废重下。
+    // 现按分片 URL 的 sha1 缓存，广告组被 strip 掉且不影响正片复用。
+    const segs = Array.from({ length: 20 }, (_, i) => `v${i}.ts`);
+    const main = (from: number, to: number) =>
+      segs.slice(from, to).flatMap((s) => ['#EXTINF:12.0,', s]);
+    const ads = ['ad0.ts', 'ad1.ts', 'ad2.ts', 'ad3.ts'].flatMap((s) => ['#EXTINF:5.0,', s]);
+    const playlistA = ['#EXTM3U', '#EXT-X-TARGETDURATION:13', '#EXT-X-PLAYLIST-TYPE:VOD', ...main(0, 20), '#EXT-X-ENDLIST'].join('\n');
+    // 第二次清单：正片 0-9 后插入一组 4 片 20s 明文广告（前邻/后邻各 120s ≥ 120s → 被 stripAdGroups 剔除）
+    const playlistB = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:13',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      ...main(0, 10),
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      ...ads,
+      '#EXT-X-DISCONTINUITY',
+      ...main(10, 20),
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    let currentPlaylist = playlistA;
+    let failV10 = true;
+    const fetchCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        fetchCalls.push(url);
+        if (url.endsWith('index.m3u8')) return okResponse(currentPlaylist, { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('v10.ts') && failV10) return new Response('busy', { status: 503 });
+        if (url.endsWith('.ts')) return okResponse(new Uint8Array([0x47, 0x00]), { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+
+    // 第一次：v0..v9 成功入缓存，v10 503 重试后失败
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, segmentTimeoutMs: 1000 })
+    ).rejects.toThrow(/分片 11 下载失败/);
+    expect((await fsp.readdir(`${out}.segs`)).filter((f) => f.endsWith('.seg'))).toHaveLength(10);
+
+    // 第二次：清单变了（插了广告组、位置/总量都不同）
+    currentPlaylist = playlistB;
+    failV10 = false;
+    fetchCalls.length = 0;
+    const reports: Array<{ current: number; total: number; percentage: number }> = [];
+    const result = await downloadToFile({
+      url: 'https://cdn.example.com/show/index.m3u8',
+      outputFile: out,
+      onProgress: (p) => reports.push({ current: p.current, total: p.total, percentage: p.percentage }),
+    });
+    expect(result.kind).toBe('hls');
+    // 正片前 10 片全部命中缓存（按 URL 哈希），只补下 v10..v19
+    for (let i = 0; i < 10; i++) {
+      expect(fetchCalls.filter((u) => u.endsWith(`/v${i}.ts`))).toHaveLength(0);
+    }
+    for (let i = 10; i < 20; i++) {
+      expect(fetchCalls.filter((u) => u.endsWith(`/v${i}.ts`))).toHaveLength(1);
+    }
+    // 广告组已被 strip 掉，不会被请求也不会入缓存
+    for (let i = 0; i < 4; i++) {
+      expect(fetchCalls.filter((u) => u.endsWith(`/ad${i}.ts`))).toHaveLength(0);
+    }
+    expect(reports.at(-1)).toMatchObject({ current: 20, total: 20, percentage: 100 });
+    expect((await fsp.readFile(out)).length).toBe(20 * 4);
+    expect((await fsp.readdir(`${out}.segs`)).filter((f) => f.endsWith('.seg'))).toHaveLength(20);
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
@@ -395,9 +474,14 @@ describe('downloadToFile · 分段加密（AES-128 段 + METHOD=NONE 明文段�
     await expect(
       downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, segmentTimeoutMs: 1000 })
     ).rejects.toThrow(/分片 3 下载失败/);
-    // 第 1 片已解密写入缓存（不是密文）：缓存内容与明文 TS 一致
-    const cached = new Uint8Array(await fsp.readFile(`${out}.segs/000001.ts`));
-    expect(cached).toEqual(PLAIN_TS);
+    // 第 1 片（enc.ts）与第 2 片（明文广告 plain-ad.ts）已入缓存：按 URL 哈希命名 `<sha1>.seg`，
+    // 其中 enc.ts 存的是解密后的明文 TS（不是密文）
+    const cachedFiles = (await fsp.readdir(`${out}.segs`)).filter((f) => f.endsWith('.seg'));
+    expect(cachedFiles).toHaveLength(2);
+    const cachedContents = await Promise.all(
+      cachedFiles.map(async (f) => new Uint8Array(await fsp.readFile(path.join(`${out}.segs`, f))))
+    );
+    expect(cachedContents).toContainEqual(PLAIN_TS);
 
     failEnc2 = false;
     calls.length = 0;

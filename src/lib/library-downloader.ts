@@ -8,6 +8,7 @@ import { parseM3u8FromText } from './m3u8-parse';
 import { collectSegmentKeys, decryptSegmentAtIndex } from './hls-crypto';
 import { StreamingTransmuxer } from './mp4-transmuxer';
 import { fetchWithSafeRedirects } from './fetch-utils';
+import { indexFragmentedMp4, isFragmentedMp4File } from './mp4-indexer';
 
 /**
  * 服务端整集下载器（Node 运行时）。
@@ -43,6 +44,11 @@ export interface ServerDownloadOptions {
    * 下标会漂移，按 URL 哈希才能跨重试复用（详见 segmentCacheKey 注释）。
    */
   segmentCacheDir?: string;
+  /**
+   * 索引化进度回调（0..1）：HLS 转封装完成后的 fMP4 → 标准 MP4 重写阶段。
+   * 该阶段会再读写一遍整集文件（约 10 秒/GB），调用方据此把任务状态显示为「整理播放索引」。
+   */
+  onIndexProgress?: (ratio: number) => void;
 }
 
 const MAX_SEGMENT_RETRIES = 3;
@@ -382,11 +388,27 @@ export async function downloadToFile(
     }
     report({ current: total, total, percentage: 100, status: 'processing' });
     await transmuxer.finish();
+
+    // —— 索引化：mux.js 产出的是 fMP4（moof/mdat 分片、无样本索引），
+    // Chrome 必须顺序扫描全文件才能起播（实测 964MB 局域网要 ~18s、1400+ Range 请求，外网直接播不出来）。
+    // 这里把它重写成标准 faststart 单 mdat MP4（moov 带 stbl 索引），重写完成前不改名。
+    if (await isFragmentedMp4File(partFile)) {
+      await indexFragmentedMp4(partFile, `${partFile}.indexed.mp4`, {
+        signal,
+        onProgress: opts.onIndexProgress ? (p) => opts.onIndexProgress?.(p.ratio) : undefined,
+      });
+      // 用索引化后的成品替换掉分片文件（同目录 rename 原子）
+      await fsp.rm(partFile, { force: true }).catch(() => {});
+      await fsp.rename(`${partFile}.indexed.mp4`, partFile);
+    }
+
     await fsp.rename(partFile, outputFile);
     return { durationSeconds: parsed.totalDuration, kind: 'hls' };
   } catch (err) {
     await transmuxer.abort().catch(() => {});
     await fsp.rm(partFile, { force: true }).catch(() => {});
+    await fsp.rm(`${partFile}.indexed.mp4`, { force: true }).catch(() => {});
+    await fsp.rm(`${partFile}.indexed.mp4.tmp`, { force: true }).catch(() => {});
     throw err;
   }
 }

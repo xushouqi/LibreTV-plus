@@ -722,6 +722,12 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
         segmentTimeoutMs: cfg.segmentTimeoutMs,
         onProgress,
         segmentCacheDir: segCacheAbs,
+        onIndexProgress: (ratio) => {
+          // 索引化阶段：下载分片进度已 100%，这里把进度映射到 90~100 让界面不长期停在 100% 却未完成
+          task.status = 'processing';
+          task.progress = Math.min(99, Math.round(90 + ratio * 9));
+          touchProgress(task);
+        },
       });
     } catch (err) {
       if (ctrl.signal.aborted) {

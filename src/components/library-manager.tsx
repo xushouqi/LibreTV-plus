@@ -12,6 +12,7 @@ import {
   MAX_LIBRARY_CONCURRENCY,
   MIN_LIBRARY_CONCURRENCY,
   SHOW_LIBRARY_MANAGER_EVENT,
+  type LibraryReindexState,
   type LibraryStatus,
   type LibrarySubscription,
   type LibraryTask,
@@ -65,6 +66,9 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
   const [savingConcurrency, setSavingConcurrency] = useState(false);
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [checkingAll, setCheckingAll] = useState(false);
+  /** 存量文件「重建播放索引」进度（fMP4 → 标准 MP4） */
+  const [reindex, setReindex] = useState<LibraryReindexState | null>(null);
+  const [reindexBusy, setReindexBusy] = useState(false);
   /** 展开/收起的剧集组键集合（默认全部收起：一部剧几十集不该把列表撑爆） */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
 
@@ -79,14 +83,16 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
 
   const refresh = useCallback(async () => {
     try {
-      const [tasksRes, statusRes, subsRes] = await Promise.all([
+      const [tasksRes, statusRes, subsRes, reindexRes] = await Promise.all([
         api.libraryTasks(),
         api.libraryStatus(false),
         api.librarySubscriptions().catch(() => ({ subscriptions: [] as LibrarySubscription[] })),
+        api.libraryReindexStatus().catch(() => null),
       ]);
       setTasks(tasksRes.tasks);
       setStatus(statusRes);
       setSubscriptions(subsRes.subscriptions);
+      if (reindexRes) setReindex(reindexRes.state);
       setError(null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '读取入库任务失败');
@@ -100,14 +106,16 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
     void refresh();
   }, [isOpen, refresh]);
 
-  // 轮询：打开抽屉或有活动任务时更频繁（订阅列表一并刷新，能看到每小时检查的结果）
+  // 轮询：打开抽屉或有活动任务/索引重建时更频繁（订阅列表一并刷新，能看到每小时检查的结果）
   useEffect(() => {
     if (!isOpen) return;
-    const hasActive = tasks.some((t) => t.status === 'waiting' || t.status === 'downloading' || t.status === 'processing');
+    const hasActive =
+      (reindex?.running ?? false) ||
+      tasks.some((t) => t.status === 'waiting' || t.status === 'downloading' || t.status === 'processing');
     const interval = hasActive ? 1500 : 10_000;
     const timer = setInterval(() => void refresh(), interval);
     return () => clearInterval(timer);
-  }, [isOpen, tasks, refresh]);
+  }, [isOpen, tasks, reindex?.running, refresh]);
 
   const onCancel = async (t: LibraryTask) => {
     try {
@@ -151,6 +159,36 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
       toast(err instanceof ApiError ? err.message : '保存并发设置失败', 'error');
     } finally {
       setSavingConcurrency(false);
+    }
+  };
+
+  const onStartReindex = async () => {
+    if (reindexBusy) return;
+    setReindexBusy(true);
+    try {
+      const res = await api.libraryStartReindex();
+      setReindex(res.state);
+      toast('已开始重建播放索引，超清剧集需要逐个重写文件，可后台运行', 'info');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '启动索引重建失败', 'error');
+    } finally {
+      setReindexBusy(false);
+    }
+  };
+
+  const onCancelReindex = async () => {
+    if (reindexBusy) return;
+    setReindexBusy(true);
+    try {
+      const res = await api.libraryCancelReindex();
+      setReindex(res.state);
+      toast('已请求取消，当前文件处理完即停止', 'info');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '取消索引重建失败', 'error');
+    } finally {
+      setReindexBusy(false);
     }
   };
 
@@ -307,6 +345,80 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
           )}
         </div>
 
+        {/* 播放索引重建：早期入库的 HLS 剧集是 fMP4（moof/mdat 分片、无样本索引），
+            浏览器要顺序扫描全文件才能起播（外网基本播不出来）。这里把存量文件逐个改写为标准 faststart MP4 */}
+        <div className="card p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-sm font-medium text-content">播放索引修复</span>
+              {reindex?.running && (
+                <span className="text-xs text-faint">
+                  进行中 {reindex.done}/{reindex.total || '?'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {reindex?.running ? (
+                <button
+                  type="button"
+                  className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors disabled:opacity-60"
+                  disabled={reindexBusy}
+                  onClick={() => void onCancelReindex()}
+                >
+                  取消
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors disabled:opacity-60"
+                  disabled={reindexBusy}
+                  onClick={() => void onStartReindex()}
+                >
+                  重建播放索引
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-faint leading-relaxed">
+            早期入库的剧集是分片 fMP4 文件，浏览器需要扫描整个文件才能起播（大文件外网基本播不出来）。
+            重建会把它们改写为标准 MP4（每个约 1GB 文件需要 10 秒左右），普通 MP4 自动跳过。
+          </p>
+          {reindex?.running && (
+            <div className="space-y-1">
+              <div className="h-1.5 rounded-full bg-chip overflow-hidden">
+                <div
+                  className="h-full bg-accent transition-all"
+                  style={{
+                    width: `${Math.max(
+                      0,
+                      Math.min(100, reindex.total > 0 ? ((reindex.done + reindex.currentRatio) / reindex.total) * 100 : 0)
+                    )}%`,
+                  }}
+                />
+              </div>
+              {reindex.current && <p className="text-xs text-faint break-all">正在处理：{reindex.current}</p>}
+              <p className="text-xs text-faint">
+                已修复 {reindex.fixed} · 跳过 {reindex.skipped} · 失败 {reindex.failed}
+              </p>
+            </div>
+          )}
+          {!reindex?.running && reindex?.finishedAt && (
+            <div className="space-y-0.5">
+              <p className="text-xs text-faint">
+                上次重建：修复 {reindex.fixed} · 跳过 {reindex.skipped} · 失败 {reindex.failed}
+              </p>
+              {reindex.errors.slice(0, 3).map((e) => (
+                <p key={e.path} className="text-xs text-red-500 break-all leading-relaxed">
+                  {e.path}：{e.message}
+                </p>
+              ))}
+              {reindex.errors.length > 3 && (
+                <p className="text-xs text-faint">另有 {reindex.errors.length - 3} 个文件失败</p>
+              )}
+            </div>
+          )}
+        </div>
+
         {error && (
           <div className="rounded-lg bg-chip px-3 py-2 text-xs text-muted">
             {error}
@@ -416,9 +528,16 @@ function LibraryTaskRow({
       {compact ? '' : LIBRARY_KIND_LABEL[t.kind]}
       {!compact && t.kind !== 'movie' ? ` · S${String(t.season).padStart(2, '0')}E${String(t.episode).padStart(2, '0')}` : ''}
       {!compact ? ' · ' : ''}
-      {autoRetryWaiting ? `自动重试中（第 ${t.autoRetries} 次）` : LIBRARY_STATUS_LABEL[t.status]}
+      {autoRetryWaiting
+        ? `自动重试中（第 ${t.autoRetries} 次）`
+        : t.status === 'processing' && t.progress >= 90
+          ? '整理播放索引'
+          : LIBRARY_STATUS_LABEL[t.status]}
       {(t.status === 'downloading' || t.status === 'processing') && t.segmentsTotal > 0
         ? ` · ${t.segmentsDone}/${t.segmentsTotal} 分片`
+        : ''}
+      {(t.status === 'downloading' || t.status === 'processing') && t.progress > 0
+        ? ` · ${Math.round(Math.max(0, Math.min(100, t.progress)))}%`
         : ''}
       {t.status === 'completed' && t.durationSeconds
         ? ` · ${Math.floor(t.durationSeconds / 60)}分${String(Math.round(t.durationSeconds % 60)).padStart(2, '0')}秒`

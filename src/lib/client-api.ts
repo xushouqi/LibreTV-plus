@@ -346,6 +346,22 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /** 存量媒体库文件「重建播放索引」（fMP4 → 标准 MP4）：查询进度 */
+  libraryReindexStatus: () =>
+    request<{ state: import('./library-client').LibraryReindexState }>('/api/library/reindex'),
+
+  /** 启动存量文件重建播放索引（幂等，已在运行返回当前进度） */
+  libraryStartReindex: () =>
+    request<{ state: import('./library-client').LibraryReindexState }>('/api/library/reindex', {
+      method: 'POST',
+    }),
+
+  /** 取消正在进行的索引重建（当前文件清理临时文件） */
+  libraryCancelReindex: () =>
+    request<{ state: import('./library-client').LibraryReindexState }>('/api/library/reindex', {
+      method: 'DELETE',
+    }),
+
   /** 订阅追更列表 */
   librarySubscriptions: () =>
     request<{ subscriptions: import('./library-client').LibrarySubscription[] }>('/api/library/subscriptions'),

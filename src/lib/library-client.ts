@@ -45,6 +45,28 @@ export interface LibraryStatus {
   jellyfin: { configured: boolean; url: string; ok?: boolean; error?: string };
 }
 
+/** 存量文件「重建播放索引」进度（GET/POST/DELETE /api/library/reindex） */
+export interface LibraryReindexState {
+  running: boolean;
+  /** 扫描到的视频总数 */
+  total: number;
+  /** 已处理（含跳过/失败） */
+  done: number;
+  /** 实际重写成功的文件数 */
+  fixed: number;
+  /** 不是 fMP4、无需处理 */
+  skipped: number;
+  /** 处理失败的文件数 */
+  failed: number;
+  /** 当前正在处理的相对路径 */
+  current: string | null;
+  /** 当前文件索引化进度 0..1 */
+  currentRatio: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  errors: Array<{ path: string; message: string }>;
+}
+
 /** 并发数范围（与服务端 1-4 档位、安卓缓存下载页一致） */
 export const MIN_LIBRARY_CONCURRENCY = 1;
 export const MAX_LIBRARY_CONCURRENCY = 4;

@@ -700,7 +700,8 @@ describe('失败自动重试（上游抖动不必人工点重试）', () => {
     expect(waiting.nextRetryAt!).toBeGreaterThan(Date.now() + 30_000);
     expect(waiting.error).toContain('m3u8 拉取失败：HTTP 504');
     expect(waiting.finishedAt).toBeUndefined();
-    expect((await service.getLibraryStatus()).running).toBe(0);
+    // 退回 waiting 后 runTask 的 finally 才释放并发占位，等 running 归零再断言（避免竞态）
+    await waitFor(async () => (await service.getLibraryStatus()).running === 0);
     // 落盘的任务文件里也带上这两个字段（重启后能接着等）
     const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-tasks.json'), 'utf8'));
     expect(onDisk.tasks[0].status).toBe('waiting');

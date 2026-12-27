@@ -47,6 +47,10 @@ beforeEach(async () => {
   process.env.LIBRARY_DATA_DIR = dataDir;
   process.env.LIBRARY_MIN_FREE_GB = '0';
   process.env.LIBRARY_CONCURRENCY = '1';
+  // 默认关闭自动重试，保持既有用例「失败即终态、手动重试」的语义；
+  // 自动重试用例在各自的 describe 内显式开启。
+  process.env.LIBRARY_AUTO_RETRY_MAX = '0';
+  delete process.env.LIBRARY_AUTO_RETRY_DELAYS;
   delete process.env.JELLYFIN_URL;
   delete process.env.JELLYFIN_API_KEY;
   downloadControl.impl = async (opts) => {
@@ -58,8 +62,10 @@ beforeEach(async () => {
   };
   jellyfinShouldFail = false;
   jellyfinCalls.length = 0;
-  // 重置进程内状态（测试隔离）
+  // 重置进程内状态（测试隔离）：顺手清掉上一用例遗留的自动重试唤醒定时器
   const g = globalThis as unknown as Record<string, unknown>;
+  const oldState = g['__libretv_library_state__'] as { retryTimer?: ReturnType<typeof setTimeout> | null } | undefined;
+  if (oldState?.retryTimer) clearTimeout(oldState.retryTimer);
   delete g['__libretv_library_state__'];
   delete g['__libretv_library_settings__'];
   const sub = await import('./library-subscriptions');
@@ -69,6 +75,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   const g = globalThis as unknown as Record<string, unknown>;
+  const oldState = g['__libretv_library_state__'] as { retryTimer?: ReturnType<typeof setTimeout> | null } | undefined;
+  if (oldState?.retryTimer) clearTimeout(oldState.retryTimer);
   delete g['__libretv_library_state__'];
   delete g['__libretv_library_settings__'];
   delete g['__libretv_library_index__'];
@@ -81,6 +89,8 @@ afterEach(async () => {
   delete process.env.LIBRARY_DATA_DIR;
   delete process.env.LIBRARY_MIN_FREE_GB;
   delete process.env.LIBRARY_CONCURRENCY;
+  delete process.env.LIBRARY_AUTO_RETRY_MAX;
+  delete process.env.LIBRARY_AUTO_RETRY_DELAYS;
 });
 
 describe('createLibraryTask · 参数校验', () => {
@@ -638,5 +648,214 @@ describe('运行时并发设置（任务界面「同时下载」）', () => {
   it('非法参数被拒绝', async () => {
     await expect(service.updateLibrarySettings({ concurrency: 'abc' })).rejects.toThrow(/concurrency/);
     await expect(service.updateLibrarySettings(null)).rejects.toThrow(/JSON/);
+  });
+});
+
+describe('失败自动重试（上游抖动不必人工点重试）', () => {
+  it('瞬时失败（源站 HTTP 504）→ 退回 waiting 并带退避时间戳与重试计数；到点自动重跑成功', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '2';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '0';
+    let attempts = 0;
+    downloadControl.impl = async (opts) => {
+      attempts++;
+      if (attempts === 1) throw new Error('源站返回 HTTP 504，无法下载');
+      await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
+      await fsp.writeFile(opts.outputFile, Buffer.from('RETRY-OK'));
+      return { durationSeconds: 10, kind: 'hls' };
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '自动重试片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'completed');
+    const done = (await service.getLibraryTask(task.id))!;
+    expect(attempts).toBe(2);
+    expect(done.error).toBeUndefined();
+    // 自动重试成功后清掉计数与退避时间戳
+    expect(done.autoRetries).toBeUndefined();
+    expect(done.nextRetryAt).toBeUndefined();
+    expect(done.outputPath).toBe('movies/自动重试片/自动重试片.mp4');
+  });
+
+  it('瞬时失败退回 waiting 期间：保留错误原文、不占并发、带 nextRetryAt 与 autoRetries=1', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '2';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '60'; // 足够长，观察等待期间的字段
+    downloadControl.impl = async () => {
+      throw new Error('播放列表解析失败：m3u8 拉取失败：HTTP 504');
+    };
+    const task = await service.createLibraryTask({
+      kind: 'tv',
+      title: '等待重试剧',
+      season: 1,
+      episode: 3,
+      url: 'https://cdn.example.com/tv/e3.m3u8',
+    });
+    await waitFor(async () => {
+      const t = await service.getLibraryTask(task.id);
+      return t?.status === 'waiting' && typeof t.nextRetryAt === 'number';
+    });
+    const waiting = (await service.getLibraryTask(task.id))!;
+    expect(waiting.autoRetries).toBe(1);
+    expect(waiting.nextRetryAt!).toBeGreaterThan(Date.now() + 30_000);
+    expect(waiting.error).toContain('m3u8 拉取失败：HTTP 504');
+    expect(waiting.finishedAt).toBeUndefined();
+    expect((await service.getLibraryStatus()).running).toBe(0);
+    // 落盘的任务文件里也带上这两个字段（重启后能接着等）
+    const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-tasks.json'), 'utf8'));
+    expect(onDisk.tasks[0].status).toBe('waiting');
+    expect(onDisk.tasks[0].autoRetries).toBe(1);
+    expect(typeof onDisk.tasks[0].nextRetryAt).toBe('number');
+  });
+
+  it('确定性失败（分片 404 / 不支持加密 / 无法识别地址 / 已取消 / 任务超时）→ 直接进入 failed，不自动重试', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '3';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '0';
+    const cases: Array<{ title: string; message: string }> = [
+      { title: '404片', message: '分片 3 源站缺失（HTTP 404），该来源无法完整下载，建议更换来源' },
+      { title: '加密片', message: '不支持的加密方式：SAMPLE-AES' },
+      { title: '地址片', message: '无法识别的播放地址（不是 m3u8 也不是视频直链，Content-Type=text/html）' },
+      { title: 'fmp4片', message: '该集为 fMP4（EXT-X-MAP）分片，暂不支持入库' },
+    ];
+    let calls = 0;
+    for (const c of cases) {
+      let first = true;
+      downloadControl.impl = async () => {
+        calls++;
+        if (first) {
+          first = false;
+          throw new Error(c.message);
+        }
+        return { durationSeconds: 1, kind: 'hls' };
+      };
+      const task = await service.createLibraryTask({
+        kind: 'movie',
+        title: c.title,
+        url: `https://cdn.example.com/${encodeURIComponent(c.title)}/index.m3u8`,
+      });
+      await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'failed', 3000);
+      const failed = (await service.getLibraryTask(task.id))!;
+      expect(failed.error).toBe(c.message);
+      expect(failed.autoRetries).toBeUndefined();
+      expect(failed.nextRetryAt).toBeUndefined();
+      // 给退避定时器一点时间：确定性失败不会再次被调度
+      await new Promise((r) => setTimeout(r, 50));
+      expect((await service.getLibraryTask(task.id))!.status).toBe('failed');
+    }
+    expect(calls).toBe(cases.length); // 每个用例只下载了 1 次
+  });
+
+  it('自动重试次数用尽 → 最终 failed，错误文案注明「（已自动重试 N 次）」', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '1';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '0';
+    let attempts = 0;
+    downloadControl.impl = async () => {
+      attempts++;
+      throw new Error('解密密钥加载失败：HTTP 504');
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '耗尽片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'failed', 4000);
+    const failed = (await service.getLibraryTask(task.id))!;
+    expect(attempts).toBe(2); // 首次 + 自动重试 1 次
+    expect(failed.error).toBe('解密密钥加载失败：HTTP 504（已自动重试 1 次）');
+    expect(failed.nextRetryAt).toBeUndefined();
+    expect(failed.autoRetries).toBe(1);
+  });
+
+  it('手动 retryLibraryTask 清零 autoRetries / nextRetryAt，重新获得完整重试预算', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '1';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '0';
+    let fail = true;
+    downloadControl.impl = async (opts) => {
+      if (fail) throw new Error('源站返回 HTTP 503，无法下载');
+      await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
+      await fsp.writeFile(opts.outputFile, Buffer.from('OK'));
+      return { durationSeconds: 5, kind: 'hls' };
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '手动清零片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'failed', 4000);
+    expect((await service.getLibraryTask(task.id))!.autoRetries).toBe(1);
+    fail = false;
+    const retried = await service.retryLibraryTask(task.id);
+    expect(retried?.autoRetries).toBeUndefined();
+    expect(retried?.nextRetryAt).toBeUndefined();
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'completed');
+  });
+
+  it('等待自动重试中的任务被取消 → failed「已取消」，清掉 nextRetryAt/autoRetries 且不会再被调度', async () => {
+    process.env.LIBRARY_AUTO_RETRY_MAX = '2';
+    process.env.LIBRARY_AUTO_RETRY_DELAYS = '60';
+    let attempts = 0;
+    downloadControl.impl = async () => {
+      attempts++;
+      throw new Error('源站响应超时，无法下载');
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '取消等待片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => {
+      const t = await service.getLibraryTask(task.id);
+      return t?.status === 'waiting' && typeof t.nextRetryAt === 'number';
+    });
+    await service.cancelLibraryTask(task.id);
+    const cancelled = (await service.getLibraryTask(task.id))!;
+    expect(cancelled.status).toBe('failed');
+    expect(cancelled.error).toBe('已取消');
+    expect(cancelled.nextRetryAt).toBeUndefined();
+    expect(cancelled.autoRetries).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(attempts).toBe(1);
+    expect((await service.getLibraryTask(task.id))!.status).toBe('failed');
+  });
+
+  it('isRetryableLibraryFailure：瞬时错误可重试，确定性/取消/超时类不重试', () => {
+    const retryable = [
+      '源站返回 HTTP 504，无法下载',
+      '源站返回 HTTP 502，无法下载',
+      '源站返回 HTTP 408，无法下载',
+      '源站返回 HTTP 429，无法下载',
+      '播放列表解析失败：m3u8 拉取失败：HTTP 504',
+      '解密密钥加载失败：HTTP 503',
+      '源站响应超时，无法下载',
+      'm3u8 拉取超时',
+      '解密密钥加载超时',
+      'The operation was aborted due to timeout',
+      '上游请求失败（HTTP 502）',
+      'read ECONNRESET',
+      'connect ETIMEDOUT 1.2.3.4:443',
+      'getaddrinfo EAI_AGAIN vod1.maowushi.com',
+      'socket disconnected',
+      'network timeout',
+      '分片 2 下载失败（HTTP 503）',
+    ];
+    for (const msg of retryable) expect(service.isRetryableLibraryFailure(msg), msg).toBe(true);
+
+    const notRetryable = [
+      undefined,
+      '',
+      '已取消',
+      '任务已取消',
+      '任务超时',
+      '分片 3 源站缺失（HTTP 404），该来源无法完整下载，建议更换来源',
+      '源站返回 HTTP 404，无法下载',
+      '不支持的加密方式：SAMPLE-AES',
+      '该集使用 BYTERANGE 分片，暂不支持入库',
+      '该集为 fMP4（EXT-X-MAP）分片，暂不支持入库',
+      '无法识别的播放地址（不是 m3u8 也不是视频直链，Content-Type=text/html）',
+      '目标路径超出媒体库根目录',
+      '网络抖动',
+      '第 2 集源站 502',
+    ];
+    for (const msg of notRetryable) expect(service.isRetryableLibraryFailure(msg), String(msg)).toBe(false);
   });
 });

@@ -43,6 +43,8 @@ interface LibraryStoreState {
   pumping: boolean;
   /** 上次进度落盘时间（节流写盘） */
   lastPersistAt: number;
+  /** 等待自动重试的唤醒定时器（等待队列全部在退避窗口内时，到点再 pump） */
+  retryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const GLOBAL_KEY = '__libretv_library_state__';
@@ -56,6 +58,7 @@ function getState(): LibraryStoreState {
       running: new Map(),
       pumping: false,
       lastPersistAt: 0,
+      retryTimer: null,
     };
   }
   return g[GLOBAL_KEY]!;
@@ -109,6 +112,7 @@ export async function ensureLibraryLoaded(): Promise<void> {
   await loadLibrarySettings(cfg.dataDir);
   state.tasks = await readTasksFile(cfg);
   let changed = false;
+  const now = Date.now();
   for (const t of state.tasks) {
     if (t.status === 'downloading' || t.status === 'processing') {
       // 被中断的任务：回到队列等待续传。segmentsDone/Total 保留，进度按已缓存分片恢复
@@ -118,7 +122,13 @@ export async function ensureLibraryLoaded(): Promise<void> {
           ? Math.min(99, Math.round((t.segmentsDone / t.segmentsTotal) * 100))
           : 0;
       t.error = undefined;
-      t.updatedAt = Date.now();
+      // 重启后不再等退避：直接进入可调度状态
+      t.nextRetryAt = undefined;
+      t.updatedAt = now;
+      changed = true;
+    } else if (t.status === 'waiting' && t.nextRetryAt && t.nextRetryAt <= now) {
+      // 退避窗口已过（例如停机期间到点）→ 清掉等待时间戳，立即参与调度
+      t.nextRetryAt = undefined;
       changed = true;
     }
   }
@@ -376,6 +386,9 @@ export async function cancelLibraryTask(id: string): Promise<LibraryTask | undef
       task.status = 'failed';
       task.error = '已取消';
       task.progress = 0;
+      // 等待自动重试的任务被取消：清掉退避时间戳与重试计数，避免残留调度
+      task.nextRetryAt = undefined;
+      task.autoRetries = undefined;
       task.finishedAt = Date.now();
       task.updatedAt = Date.now();
       await dropTaskCache(id);
@@ -384,6 +397,42 @@ export async function cancelLibraryTask(id: string): Promise<LibraryTask | undef
     // 运行中的任务由 runTask 的 abort 处理逻辑落状态并清理缓存
   }
   return task;
+}
+
+/**
+ * 失败原因是否适合自动重试。
+ *
+ * 只有「瞬时性」失败才值得自动重试：上游 5xx/408/429、连接层错误（断连/超时），
+ * 这类问题来自上游抖动或网络波动，退避后重试大概率成功（分片缓存还在，可续传）。
+ * 明确的「确定性」失败（4xx 源站缺失、加密方式不支持、BYTERANGE/fMP4、
+ * 已取消、用户主动取消、任务超时、源站返回非视频/无法识别）重试多少次都一样，直接失败。
+ */
+export function isRetryableLibraryFailure(message: string | undefined): boolean {
+  if (!message) return false;
+  // 用户取消 / 任务超时 / 已取消：不是上游问题，绝不自动重试
+  if (message === '已取消' || message === '任务已取消' || message === '任务超时') return false;
+  // 确定性错误：4xx 源站缺失、加密方式不支持、分片格式不支持、无法识别的内容
+  if (
+    message.includes('源站缺失') ||
+    message.includes('不支持的加密方式') ||
+    message.includes('暂不支持入库') ||
+    message.includes('无法识别的播放地址') ||
+    message.includes('目标路径超出媒体库根目录')
+  ) {
+    return false;
+  }
+  // 瞬时性错误：上游 5xx / 408 / 429 / 连接错误 / 超时
+  return (
+    /HTTP 5\d\d|HTTP 408|HTTP 429/.test(message) ||
+    message.includes('上游请求失败') ||
+    message.includes('aborted due to timeout') ||
+    message.includes('超时') ||
+    message.includes('ECONNRESET') ||
+    message.includes('ETIMEDOUT') ||
+    message.includes('EAI_AGAIN') ||
+    message.includes('socket disconnected') ||
+    message.includes('network')
+  );
 }
 
 /** 清掉任务的临时目录（含分段缓存）：成功、删除、取消时调用 */
@@ -412,6 +461,9 @@ export async function retryLibraryTask(id: string): Promise<LibraryTask | undefi
   task.jellyfinError = undefined;
   task.startedAt = undefined;
   task.finishedAt = undefined;
+  // 手动重试：清掉自动重试计数与退避时间，重新获得完整的自动重试预算、立即可调度
+  task.autoRetries = undefined;
+  task.nextRetryAt = undefined;
   task.updatedAt = Date.now();
   await persistTasks();
   schedulePump();
@@ -447,15 +499,21 @@ async function pump(): Promise<void> {
     for (;;) {
       if (!isLibraryEnabled()) return;
       const cfg = getLibraryConfig();
-      const waiting = state.tasks.filter((t) => t.status === 'waiting');
-      if (!waiting.length) return;
+      const now = Date.now();
+      // 等待队列里剔除仍在自动重试退避窗口内的任务（status 已是 waiting，但还没到重试时间）
+      const waiting = state.tasks.filter((t) => t.status === 'waiting' && (!t.nextRetryAt || t.nextRetryAt <= now));
+      if (!waiting.length) {
+        armRetryTimer(state);
+        return;
+      }
       if (state.running.size >= cfg.concurrency) return;
       const next = waiting[waiting.length - 1]; // 最旧优先（unshift 新任务在前）
       // 占位：先标记为 downloading 防止并发重复调度
       next.status = 'downloading';
-      next.startedAt = Date.now();
-      next.updatedAt = Date.now();
+      next.startedAt = now;
+      next.updatedAt = now;
       next.error = undefined;
+      next.nextRetryAt = undefined;
       // 续传：保留上次已下载进度（真实进度由 onProgress 推进），首次运行保持 0
       next.progress =
         next.segmentsTotal > 0 && next.segmentsDone > 0
@@ -471,6 +529,34 @@ async function pump(): Promise<void> {
   } finally {
     state.pumping = false;
   }
+}
+
+/**
+ * 等待队列里若还有任务在退避窗口内，约定最早到点的那一个时间唤醒一次 pump。
+ * 若已有更早的定时器则保留（避免每次 pump 都重置导致永远等不到）。
+ */
+function armRetryTimer(state: LibraryStoreState): void {
+  const now = Date.now();
+  const due = state.tasks
+    .filter((t) => t.status === 'waiting' && t.nextRetryAt && t.nextRetryAt > now)
+    .map((t) => t.nextRetryAt as number);
+  if (!due.length) return;
+  const soonest = Math.min(...due);
+  const delay = Math.max(0, soonest - now);
+  if (state.retryTimer) {
+    // 已有定时器且不晚于这次要唤醒的时间 → 保留（等到点再统一重扫）
+    const existing = (state.retryTimer as unknown as { _dueAt?: number })._dueAt;
+    if (typeof existing === 'number' && existing <= soonest) return;
+    clearTimeout(state.retryTimer);
+  }
+  const timer = setTimeout(() => {
+    state.retryTimer = null;
+    schedulePump();
+  }, delay);
+  // 不让定时器抱住事件循环（Node 进程退出不被挂住）
+  (timer as unknown as { unref?: () => void }).unref?.();
+  (timer as unknown as { _dueAt?: number })._dueAt = soonest;
+  state.retryTimer = timer;
 }
 
 /** 进度更新节流：同一任务最多每 700ms 写一次盘 */
@@ -541,10 +627,57 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
   // 是否在任务结束时保留临时目录（含分段缓存）：仅「失败且非取消」时为 true
   let retainTmp = false;
 
-  const fail = async (message: string, keepCache = true): Promise<void> => {
-    task.status = 'failed';
+  /**
+   * 瞬时性失败自动重试：失败后不直接进入 failed 终态，而是退回 waiting 并设置
+   * `nextRetryAt` 退避时间（分片缓存保留，到点自动续传）。
+   * 返回本次退避毫秒数；不满足条件（关闭自动重试 / 次数用尽 / 确定性失败）返回 null。
+   */
+  const scheduleAutoRetry = (message: string): number | null => {
+    const max = cfg.autoRetryMax;
+    const used = task.autoRetries ?? 0;
+    if (max <= 0 || used >= max) return null;
+    if (!isRetryableLibraryFailure(message)) return null;
+    const delays = cfg.autoRetryDelaysMs;
+    const delay = delays[Math.min(used, Math.max(0, delays.length - 1))] ?? 0;
+    task.autoRetries = used + 1;
+    task.status = 'waiting';
     task.error = message;
+    task.progress =
+      task.segmentsTotal > 0 && task.segmentsDone > 0
+        ? Math.min(99, Math.round((task.segmentsDone / task.segmentsTotal) * 100))
+        : 0;
+    task.nextRetryAt = Date.now() + delay;
+    task.finishedAt = undefined;
+    task.updatedAt = Date.now();
+    return delay;
+  };
+
+  const fail = async (message: string, keepCache = true): Promise<void> => {
+    // 瞬时性失败且仍有自动重试预算 → 回到等待队列，按退避时间自动重跑（可断点续传）
+    if (keepCache) {
+      const retryDelay = scheduleAutoRetry(message);
+      if (retryDelay !== null) {
+        retainTmp = true;
+        // 清掉不完整的 .part 视频文件，保留分段缓存
+        await fsp.rm(`${tmpVideoAbs}.part.mp4`, { force: true }).catch(() => {});
+        await persistTasks();
+        console.info(
+          `[LibreTV] 入库任务自动重试（第 ${task.autoRetries}/${cfg.autoRetryMax} 次）：` +
+            `${task.title}${task.kind !== 'movie' ? ` S${String(task.season).padStart(2, '0')}E${String(task.episode).padStart(2, '0')}` : ''}，` +
+            `${Math.round(retryDelay / 1000)}s 后重试（${message}）`
+        );
+        return;
+      }
+    }
+    // 自动重试用尽或确定性失败：进入 failed 终态
+    const retriesUsed = task.autoRetries ?? 0;
+    task.status = 'failed';
+    task.error =
+      retriesUsed > 0 && keepCache && cfg.autoRetryMax > 0
+        ? `${message}（已自动重试 ${retriesUsed} 次）`
+        : message;
     task.progress = 0;
+    task.nextRetryAt = undefined;
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
     retainTmp = keepCache;
@@ -646,6 +779,9 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
     task.outputPath = paths.relVideoFile;
     task.status = 'completed';
     task.progress = 100;
+    // 成功即结束本段自动重试流程：清掉重试计数与退避时间戳
+    task.autoRetries = undefined;
+    task.nextRetryAt = undefined;
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
     task.durationSeconds = Math.round(result.durationSeconds || 0) || undefined;

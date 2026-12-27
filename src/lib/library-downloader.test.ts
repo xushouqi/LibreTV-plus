@@ -495,3 +495,155 @@ describe('downloadToFile · 分段加密（AES-128 段 + METHOD=NONE 明文段�
     await fsp.rm(dir, { recursive: true, force: true });
   });
 });
+
+describe('downloadToFile · 元数据请求重试（360 源间歇 504 / 超时）', () => {
+  // 360 源（vod1.maowushi.com）实测会间歇性返回 HTTP 504 或响应超时：
+  // 旧实现主清单 probe / 子清单 fetchText / AES key 预取都只发一次，一次抖动整集任务直接失败。
+  // 现与分片同口径：5xx/408/429 + 连接层错误 + 单次超时可重试（最多 3 次），4xx 立即失败。
+  it('主清单 probe 先 504 两次、第三次 200 → 重试后正常下载整集（主清单共请求 3 次）', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    let probeCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('index.m3u8')) {
+        probeCalls++;
+        if (probeCalls <= 2) return new Response('gateway timeout', { status: 504 });
+        return okResponse(PLAYLIST, { 'content-type': 'application/vnd.apple.mpegurl' });
+      }
+      if (url.endsWith('.ts')) return okResponse(new Uint8Array([0x47]), { 'content-type': 'video/mp2t' });
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out });
+    expect(result.kind).toBe('hls');
+    expect(probeCalls).toBe(3);
+    expect((await fsp.readFile(out)).length).toBe(2 * 4);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('主清单 probe 连续 3 次 504 → 抛出中文错误「源站返回 HTTP 504，无法下载」，恰好 3 次请求', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const fetchMock = vi.fn(async () => new Response('gateway timeout', { status: 504 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out })
+    ).rejects.toThrow('源站返回 HTTP 504，无法下载');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('主清单 404（确定性缺失）→ 立即失败不重试，只请求 1 次', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const fetchMock = vi.fn(async () => new Response('not found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out })
+    ).rejects.toThrow(/HTTP 404/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('子清单（master m3u8）504 两次后成功 → 递归解析出 media 清单并下载完成', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360',
+      'low/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080',
+      'high/index.m3u8',
+    ].join('\n');
+    let childCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/master.m3u8')) return okResponse(master, { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('/high/index.m3u8')) {
+          childCalls++;
+          if (childCalls <= 2) return new Response('gateway timeout', { status: 504 });
+          return okResponse(PLAYLIST, { 'content-type': 'application/vnd.apple.mpegurl' });
+        }
+        if (url.endsWith('.ts')) return okResponse(new Uint8Array([0x47]), { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+    const result = await downloadToFile({ url: 'https://cdn.example.com/show/master.m3u8', outputFile: out });
+    expect(result.kind).toBe('hls');
+    expect(childCalls).toBe(3);
+    expect((await fsp.readFile(out)).length).toBe(2 * 4);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('AES key 预取 504 两次后成功 → 正常解密下载完成（key 共请求 3 次）', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const keyBytes = new Uint8Array(16).fill(0x22);
+    const ivHex = '00'.repeat(16);
+    const plist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + ivHex,
+      '#EXTINF:4.0,',
+      'enc.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    // 服务端加密（与 hls-crypto 的 AES-CBC 解密对应）
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-CBC', false, ['encrypt']);
+    const plain = new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x42, 0xf0, 0x25]);
+    const cipher = await crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, cryptoKey, plain);
+    let keyCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('index.m3u8')) return okResponse(plist, { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('key.bin')) {
+          keyCalls++;
+          if (keyCalls <= 2) return new Response('gateway timeout', { status: 504 });
+          return okResponse(keyBytes);
+        }
+        if (url.endsWith('enc.ts')) return okResponse(cipher, { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+    const result = await downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out });
+    expect(result.kind).toBe('hls');
+    expect(keyCalls).toBe(3);
+    expect((await fsp.readFile(out)).length).toBe(4);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('主清单响应超时（单次超时）→ 重试后抛中文「源站响应超时，无法下载」，不暴露英文 TimeoutError', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    const fetchMock = vi.fn(async () => {
+      throw timeoutErr;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out })
+    ).rejects.toThrow('源站响应超时，无法下载');
+    // 超时属于瞬时错误：重试到上限（3 次）
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }, 30_000);
+
+  it('任务被取消（signal aborted）→ 元数据请求立即中止，不重试', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async () => {
+      controller.abort();
+      throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, signal: controller.signal })
+    ).rejects.toThrow('任务已取消');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+});

@@ -26,6 +26,10 @@ export interface LibraryTask {
   jellyfinNotified?: boolean;
   jellyfinError?: string;
   durationSeconds?: number;
+  /** 已自动重试次数（瞬时失败后自动退回等待队列的次数；成功后清零/缺省） */
+  autoRetries?: number;
+  /** 计划自动重试的时间戳（毫秒）；status='waiting' 且该时间未到时，任务处于退避等待 */
+  nextRetryAt?: number;
 }
 
 export interface LibraryStatus {

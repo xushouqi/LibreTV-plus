@@ -52,6 +52,10 @@ services:
       # LIBRARY_MIN_FREE_GB：剩余空间低于该值拒绝新任务（默认 50）
       # - LIBRARY_MIN_FREE_GB=50
       # LIBRARY_TASK_TIMEOUT_MS / LIBRARY_SEGMENT_TIMEOUT_MS：单任务总超时（默认 30 分钟）/ 单分片超时（默认 20 秒）
+      # LIBRARY_AUTO_RETRY_MAX：瞬时性失败（上游 5xx/408/429、超时、断连）自动重试次数（0 关闭，默认 2，上限 10）
+      # - LIBRARY_AUTO_RETRY_MAX=2
+      # LIBRARY_AUTO_RETRY_DELAYS：自动重试退避（秒，逗号分隔；默认 15,60,300）
+      # - LIBRARY_AUTO_RETRY_DELAYS=15,60,300
       # LIBRARY_JELLYFIN_ROOT：Jellyfin 容器内看到的媒体库根路径，留空 = 与 LIBRARY_ROOT 相同
       # - LIBRARY_JELLYFIN_ROOT=/media
       # JELLYFIN_URL：Jellyfin 地址；JELLYFIN_API_KEY：Jellyfin 后台 → 控制台 → API 密钥生成

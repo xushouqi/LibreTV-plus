@@ -47,6 +47,15 @@ export interface ServerDownloadOptions {
 
 const MAX_SEGMENT_RETRIES = 3;
 const PROBE_TIMEOUT_MS = 20_000;
+/**
+ * 元数据请求（主清单 / 子清单 / 解密 key）的最大尝试次数。
+ *
+ * 此前这三类请求都只发一次：实测 360 源（vod1.maowushi.com）会间歇性返回
+ * HTTP 504 或响应超时，一次抖动就让整集任务直接失败（报「源站返回 HTTP 504」
+ * 或「播放列表解析失败：m3u8 拉取失败：HTTP 504」）；而分片下载早有 3 次退避重试。
+ * 现与分片同口径：5xx / 408 / 429 与连接层错误、单次超时可重试，4xx 立即失败。
+ */
+const MAX_META_RETRIES = 3;
 
 /**
  * 分片级缓存：**按分片 URL 哈希**索引（不是按清单下标）。
@@ -120,6 +129,57 @@ async function drain(res: Response): Promise<void> {
   } catch { /* 忽略 */ }
 }
 
+/** 上游 5xx / 408 / 429 视为可重试的瞬时错误；其余 4xx 是确定性缺失，重试无意义 */
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
+/** 确定性 HTTP 错误（4xx 非 408/429）：直接抛出，不参与重试 */
+class TerminalHttpError extends Error {}
+
+/** 单次请求超时（AbortSignal.timeout 抛 TimeoutError / undici 超时文案） */
+function isTimeoutFailure(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'TimeoutError' || /aborted due to timeout|timed out/i.test(err.message);
+}
+
+/**
+ * 元数据请求带退避重试（主清单 probe / 子清单 / 解密 key）。
+ *
+ * 与分片重试同样的判定：5xx/408/429 与连接层错误/单次超时可重试（退避 1s、2s）；
+ * 4xx 立即失败；任务被取消或被总超时中断（signal aborted）立即中止、不重试。
+ * 重试用尽仍超时则抛出中文的 `<超时文案>`，避免把英文 TimeoutError 直接透给任务列表。
+ */
+async function fetchMetaWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  statusMessage: (status: number) => string,
+  timeoutMessage: string
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < MAX_META_RETRIES; attempt++) {
+    if (signal?.aborted) throw new Error('任务已取消');
+    try {
+      const res = await safeFetch(url, headers, timeoutMs, signal);
+      if (res.ok) return res;
+      const status = res.status;
+      await drain(res);
+      if (!isRetryableStatus(status)) throw new TerminalHttpError(statusMessage(status));
+      lastErr = new Error(statusMessage(status));
+    } catch (err) {
+      if (err instanceof TerminalHttpError) throw err;
+      if (signal?.aborted) throw new Error('任务已取消');
+      lastErr = isTimeoutFailure(err) ? new Error(timeoutMessage) : err;
+    }
+    if (attempt < MAX_META_RETRIES - 1) {
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(timeoutMessage);
+}
+
 /** 分片下载：5xx/408/429 退避重试，其余 4xx 立即报错（源站缺失，重试无意义） */
 async function fetchSegmentWithRetry(
   url: string,
@@ -166,11 +226,14 @@ export async function downloadToFile(
   const segmentTimeoutMs = opts.segmentTimeoutMs ?? 20_000;
   const report = (p: ServerDownloadProgress) => opts.onProgress?.(p);
 
-  const probeRes = await safeFetch(url, { Accept: '*/*' }, PROBE_TIMEOUT_MS, signal);
-  if (!probeRes.ok) {
-    await drain(probeRes);
-    throw new Error(`源站返回 HTTP ${probeRes.status}，无法下载`);
-  }
+  const probeRes = await fetchMetaWithRetry(
+    url,
+    { Accept: '*/*' },
+    PROBE_TIMEOUT_MS,
+    signal,
+    (status) => `源站返回 HTTP ${status}，无法下载`,
+    '源站响应超时，无法下载'
+  );
   const contentType = (probeRes.headers.get('content-type') || '').toLowerCase();
 
   // 明确是 m3u8 的话不走直链分支（有些 CDN 把 m3u8 也标成 octet-stream）
@@ -212,11 +275,14 @@ export async function downloadToFile(
     parsed = await parseM3u8FromText(rawText, url, undefined, {
       stripLeadAd: true,
       fetchText: async (target) => {
-        const res = await safeFetch(target, { Accept: '*/*' }, PROBE_TIMEOUT_MS, signal);
-        if (!res.ok) {
-          await drain(res);
-          throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
-        }
+        const res = await fetchMetaWithRetry(
+          target,
+          { Accept: '*/*' },
+          PROBE_TIMEOUT_MS,
+          signal,
+          (status) => `m3u8 拉取失败：HTTP ${status}`,
+          'm3u8 拉取超时'
+        );
         return res.text();
       },
     });
@@ -239,11 +305,14 @@ export async function downloadToFile(
   // —— AES key 预取（按 key URI 去重；同样走 SSRF 校验） ——
   const aesKeys = new Map<string, ArrayBuffer>();
   for (const keyConf of segmentKeys) {
-    const keyRes = await safeFetch(keyConf.uri, { Accept: '*/*' }, PROBE_TIMEOUT_MS, signal);
-    if (!keyRes.ok) {
-      await drain(keyRes);
-      throw new Error(`解密密钥加载失败：HTTP ${keyRes.status}`);
-    }
+    const keyRes = await fetchMetaWithRetry(
+      keyConf.uri,
+      { Accept: '*/*' },
+      PROBE_TIMEOUT_MS,
+      signal,
+      (status) => `解密密钥加载失败：HTTP ${status}`,
+      '解密密钥加载超时'
+    );
     aesKeys.set(keyConf.uri, await keyRes.arrayBuffer());
   }
 

@@ -107,6 +107,21 @@ export function isLibraryEnabled(): boolean {
   return Boolean((process.env.LIBRARY_ROOT || '').trim());
 }
 
+/** 默认自动重试退避（秒）：15s → 60s → 5 分钟 */
+const DEFAULT_AUTO_RETRY_DELAYS_S = [15, 60, 300];
+
+/** 解析 LIBRARY_AUTO_RETRY_DELAYS（逗号分隔的秒数，如 "15,60,300"） */
+function parseAutoRetryDelaysMs(): number[] {
+  const raw = (process.env.LIBRARY_AUTO_RETRY_DELAYS || '').trim();
+  if (!raw) return DEFAULT_AUTO_RETRY_DELAYS_S.map((s) => s * 1000);
+  const secs = raw
+    .split(',')
+    .map((s) => parseInt(s.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  if (!secs.length) return DEFAULT_AUTO_RETRY_DELAYS_S.map((s) => s * 1000);
+  return secs.map((s) => s * 1000);
+}
+
 export function getLibraryConfig(): LibraryConfig {
   const root = (process.env.LIBRARY_ROOT || '').trim().replace(/\/+$/, '');
   const dataDir = (process.env.LIBRARY_DATA_DIR || '/data').trim().replace(/\/+$/, '');
@@ -121,6 +136,9 @@ export function getLibraryConfig(): LibraryConfig {
     minFreeGb: parseIntEnv('LIBRARY_MIN_FREE_GB', 50, 0),
     taskTimeoutMs: parseIntEnv('LIBRARY_TASK_TIMEOUT_MS', 30 * 60 * 1000, 1000),
     segmentTimeoutMs: parseIntEnv('LIBRARY_SEGMENT_TIMEOUT_MS', 20_000, 1000),
+    // 自动重试上限 0-10，默认 2（30 集的剧偶发上游抖动不必人工盯着点重试）
+    autoRetryMax: Math.min(parseIntEnv('LIBRARY_AUTO_RETRY_MAX', 2, 0), 10),
+    autoRetryDelaysMs: parseAutoRetryDelaysMs(),
     jellyfin: {
       url: (process.env.JELLYFIN_URL || '').trim().replace(/\/+$/, ''),
       apiKey: (process.env.JELLYFIN_API_KEY || '').trim(),

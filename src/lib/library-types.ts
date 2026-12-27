@@ -26,6 +26,10 @@ export interface LibraryConfig {
   taskTimeoutMs: number;
   /** 单个分片下载超时（毫秒） */
   segmentTimeoutMs: number;
+  /** 单任务失败后最多自动重试次数（0 表示关闭自动重试） */
+  autoRetryMax: number;
+  /** 自动重试退避时间表（毫秒）：第 1 次用 [0]、第 2 次用 [1]…；超出取最后一个 */
+  autoRetryDelaysMs: number[];
   jellyfin: {
     url: string;
     apiKey: string;
@@ -74,6 +78,18 @@ export interface LibraryTask {
   jellyfinNotified?: boolean;
   /** Jellyfin 通知结果（失败不影响入库成功） */
   jellyfinError?: string;
+  /**
+   * 已自动重试次数（失败后因上游抖动/超时被自动重新排队的次数）。
+   * 用户手动重试（retryLibraryTask）会清零，重新获得完整的自动重试预算；
+   * 之后一旦成功也清零。
+   */
+  autoRetries?: number;
+  /**
+   * 计划自动重试的时间戳（毫秒）。
+   * status='waiting' 且该时间未到之前，pump 不会调度该任务；
+   * 到期后自动恢复为普通等待任务继续下载（分片缓存保留，可断点续传）。
+   */
+  nextRetryAt?: number;
 }
 
 export interface LibrarySourceMeta {

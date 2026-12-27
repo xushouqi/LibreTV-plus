@@ -409,12 +409,14 @@ function LibraryTaskRow({
   onRetry: () => void;
   onCancel: () => void;
 }) {
+  // 处于自动重试退避窗口（status 已是 waiting，但还没到重试时间）：状态文案换成更明确的提示
+  const autoRetryWaiting = t.status === 'waiting' && (t.autoRetries ?? 0) > 0;
   const meta = (
     <>
       {compact ? '' : LIBRARY_KIND_LABEL[t.kind]}
       {!compact && t.kind !== 'movie' ? ` · S${String(t.season).padStart(2, '0')}E${String(t.episode).padStart(2, '0')}` : ''}
       {!compact ? ' · ' : ''}
-      {LIBRARY_STATUS_LABEL[t.status]}
+      {autoRetryWaiting ? `自动重试中（第 ${t.autoRetries} 次）` : LIBRARY_STATUS_LABEL[t.status]}
       {(t.status === 'downloading' || t.status === 'processing') && t.segmentsTotal > 0
         ? ` · ${t.segmentsDone}/${t.segmentsTotal} 分片`
         : ''}
@@ -462,6 +464,11 @@ function LibraryTaskRow({
       )}
       {t.status === 'failed' && t.error && (
         <p className="text-xs text-red-500 break-all leading-relaxed">{t.error}</p>
+      )}
+      {autoRetryWaiting && t.error && (
+        <p className="text-xs text-amber-600 dark:text-amber-400 break-all leading-relaxed">
+          上次失败：{t.error}（将自动重试）
+        </p>
       )}
       {t.status === 'completed' && (
         <div className="text-xs text-faint space-y-0.5">

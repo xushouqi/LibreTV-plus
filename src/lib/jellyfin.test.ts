@@ -12,6 +12,8 @@ function makeCfg(overrides?: Partial<LibraryConfig>): LibraryConfig {
     minFreeGb: 50,
     taskTimeoutMs: 30 * 60 * 1000,
     segmentTimeoutMs: 20_000,
+    autoRetryMax: 0,
+    autoRetryDelaysMs: [],
     jellyfin: { url: 'http://jf:8096', apiKey: 'KEY', timeoutMs: 2000 },
     ...overrides,
   };

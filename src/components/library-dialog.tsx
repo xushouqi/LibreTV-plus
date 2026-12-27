@@ -37,6 +37,7 @@ export function LibraryDialog({
   url,
   episodes,
   defaultScope = 'current',
+  defaultSubscribed = false,
   meta,
   source,
   vodId,
@@ -60,6 +61,8 @@ export function LibraryDialog({
   episodes?: string[];
   /** 默认入库范围：播放页默认 current（当前这一集），详情页默认 all（整部） */
   defaultScope?: 'current' | 'all';
+  /** 打开时预勾选「订阅追更」（详情页独立「订阅」入口用；服务端返回后由 canSubscribe 兜底校验） */
+  defaultSubscribed?: boolean;
   meta?: LibraryTaskRequest['meta'];
   /** 当前点播源配置与采集站影片 ID：提供时才可勾选「订阅追更」 */
   source?: { key: string; name: string; url: string; detail?: string };
@@ -93,6 +96,8 @@ export function LibraryDialog({
     return url ? [url] : [];
   }, [episodes, url]);
   const totalEpisodes = episodeUrls.length || episodeCount;
+  // 预勾选「订阅追更」只在真的能订阅时才生效（电影/单集/缺源信息一律不勾）
+  const subscribeInitially = defaultSubscribed && Boolean(source && vodId);
 
   const inferred = useMemo(
     () => defaultKind ?? inferKind(meta?.typeName, totalEpisodes),
@@ -112,7 +117,7 @@ export function LibraryDialog({
     setScope(defaultScope === 'all' && totalEpisodes > 1 ? 'all' : 'current');
     setStartEpisode(1);
     setEndEpisode(Math.max(1, totalEpisodes));
-    setSubscribed(false);
+    setSubscribed(subscribeInitially && inferred !== 'movie' && totalEpisodes > 1);
     setStatusError(null);
     let alive = true;
     void api
@@ -128,7 +133,7 @@ export function LibraryDialog({
     return () => {
       alive = false;
     };
-  }, [open, inferred, defaultTitle, defaultYear, defaultEpisode, defaultScope, totalEpisodes]);
+  }, [open, inferred, defaultTitle, defaultYear, defaultEpisode, defaultScope, totalEpisodes, subscribeInitially]);
 
   useEffect(() => {
     if (!open) return;
@@ -353,7 +358,14 @@ export function LibraryDialog({
                     key={k}
                     type="button"
                     className={cn('btn btn-sm flex-1', kind === k ? 'btn-primary' : 'btn-ghost')}
-                    onClick={() => setKind(k)}
+                    onClick={() => {
+                      setKind(k);
+                      // 切回电影时清掉订阅与全集范围（电影没有「剧集订阅」语义）
+                      if (k === 'movie') {
+                        setSubscribed(false);
+                        setScope('current');
+                      }
+                    }}
                   >
                     {LIBRARY_KIND_LABEL[k]}
                   </button>

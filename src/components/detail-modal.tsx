@@ -16,6 +16,7 @@ import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { Icon } from './icon';
 import { LibraryDialog } from './library-dialog';
+import { inferKind } from '@/lib/library-naming';
 
 /**
  * 详情弹窗：剧集列表 + 排序 + 复制链接 + 入库到 Jellyfin 媒体库（可一次性入库整部）。
@@ -32,6 +33,8 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   const [reversed, setReversed] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  /** 本次打开入库弹窗是否预勾选「订阅追更」（详情页独立「订阅」按钮入口） */
+  const [libraryPresetSubscribed, setLibraryPresetSubscribed] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -42,6 +45,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   // 关闭/切换条目时收起入库弹窗，避免残留状态套到下一条片子上
   useEffect(() => {
     setLibraryOpen(false);
+    setLibraryPresetSubscribed(false);
   }, [item]);
 
   useEffect(() => setPosterFailed(false), [item?.pic, store.imageProxyMode, store.customImageProxy]);
@@ -106,6 +110,13 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
   });
   const episodes = detail ? (reversed ? [...detail.episodes].reverse() : detail.episodes) : [];
   const info = detail?.videoInfo;
+  // 详情页独立「订阅」按钮：仅多集、非电影、且有源配置/影片 ID 时显示
+  // （与 LibraryDialog 的 canSubscribe 同一套判据，避免点了进去勾选条件又不成立）
+  const canSubscribeDetail =
+    (detail?.episodes.length ?? 0) > 1 &&
+    inferKind(info?.typeName ?? item.typeName, detail?.episodes.length ?? 0) !== 'movie' &&
+    Boolean(dialogSource) &&
+    Boolean(item.vodId);
 
   const play = (index: number) => {
     if (!detail || !detail.episodes[index]) return;
@@ -229,9 +240,25 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                       <span className="text-sm text-faint">共 {episodes.length} 集</span>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {canSubscribeDetail && (
+                        <button
+                          className="btn-ghost btn-sm"
+                          onClick={() => {
+                            setLibraryPresetSubscribed(true);
+                            setLibraryOpen(true);
+                          }}
+                          title="订阅追更：把当前全部集入库，之后上游新增的集每小时自动追加入库"
+                        >
+                          <Icon name="refresh" className="w-3.5 h-3.5" />
+                          订阅
+                        </button>
+                      )}
                       <button
                         className="btn-ghost btn-sm"
-                        onClick={() => setLibraryOpen(true)}
+                        onClick={() => {
+                          setLibraryPresetSubscribed(false);
+                          setLibraryOpen(true);
+                        }}
                         title="把整部下载到 Jellyfin 媒体库（可选择仅入库一集或全部集）"
                       >
                         <Icon name="archive" className="w-3.5 h-3.5" />
@@ -282,6 +309,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
         // 入库弹窗的「集号」对应原始详情顺序（不随倒序排列变化），这里必须传 detail.episodes
         episodes={detail?.episodes}
         defaultScope="all"
+        defaultSubscribed={libraryPresetSubscribed}
         source={dialogSource}
         vodId={item.vodId}
         meta={{

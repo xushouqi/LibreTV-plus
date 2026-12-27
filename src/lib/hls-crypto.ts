@@ -5,6 +5,27 @@
  * 因此两端一份实现即可，避免两套 IV 推导逻辑产生分歧。
  */
 
+import type { AesConf, ParsedSegment } from './m3u8-parse';
+
+/**
+ * 收集清单里各分片实际用到的加密配置（按 key URI 去重，保持首次出现顺序）。
+ *
+ * 同一集可能既有 AES-128 段又有 METHOD=NONE 明文段（360 资源等采集站的
+ * 分段加密 + 中插/片尾明文广告），因此密钥预取与「不支持的加密方式」校验
+ * 都必须按分片逐个收集，不能再只看整份清单的 `aesConf`。
+ */
+export function collectSegmentKeys(segments: ParsedSegment[]): AesConf[] {
+  const seen = new Set<string>();
+  const keys: AesConf[] = [];
+  for (const seg of segments) {
+    const key = seg.key;
+    if (!key || seen.has(key.uri)) continue;
+    seen.add(key.uri);
+    keys.push(key);
+  }
+  return keys;
+}
+
 /**
  * HLS 无 IV 属性时的分片 IV：媒体序列号（16 字节大端）。
  * RFC 8216 §4.3.2.4：KEY 带 IV 属性时全部分片共用；**无 IV 属性时
@@ -42,4 +63,27 @@ export async function decryptSegment(
   const iv = ivHex ? hexToBytes(ivHex) : ivForSegment(mediaSequence, segmentIndexZeroBased);
   const cryptoKey = await crypto.subtle.importKey('raw', key, 'AES-CBC', false, ['decrypt']);
   return crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv as BufferSource }, cryptoKey, data);
+}
+
+/**
+ * 分片解密（带序号的中文错误包装）。
+ *
+ * WebCrypto 解密失败只会抛出 `OperationError`（文案
+ * `The operation failed for an operation-specific reason`，对用户毫无信息量），
+ * 这里统一包上分片序号与可能原因，方便任务面板直接展示。
+ */
+export async function decryptSegmentAtIndex(
+  data: ArrayBuffer,
+  key: BufferSource,
+  ivHex: string | undefined,
+  mediaSequence: number,
+  segmentIndexZeroBased: number
+): Promise<ArrayBuffer> {
+  try {
+    return await decryptSegment(data, key, ivHex, mediaSequence, segmentIndexZeroBased);
+  } catch (err) {
+    const detail = err instanceof Error && err.message ? err.message : String(err);
+    const index = segmentIndexZeroBased + 1;
+    throw new Error(`分片 ${index} 解密失败（${detail}）：该分片可能是未加密的明文段，或密钥/IV 与源站不匹配`);
+  }
 }

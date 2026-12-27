@@ -474,6 +474,10 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
   const fail = async (message: string): Promise<void> => {
     task.status = 'failed';
     task.error = message;
+    // 失败任务的进度归零：下载接近尾声（如 1834/1838 片 → 100%）时失败，
+    // 若保留 100% 会让界面显示「失败 · 100%」自相矛盾。segmentsDone/Total
+    // 保留供排查，但进度条与百分比都以 progress 为准，不再显示。
+    task.progress = 0;
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
     await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});

@@ -193,3 +193,101 @@ describe('downloadToFile · HLS', () => {
     await fsp.rm(dir, { recursive: true, force: true });
   });
 });
+
+describe('downloadToFile · 分段加密（AES-128 段 + METHOD=NONE 明文段）', () => {
+  // 复刻 360 资源实测结构：正片分片 AES-128 加密，中间/片尾夹 METHOD=NONE 明文广告段。
+  // 旧实现只认整份清单最后一个 KEY 并全片解密 → 遇到明文分片 WebCrypto 抛
+  // "The operation failed for an operation-specific reason"（任务失败的原始文案）。
+  const KEY_BYTES = new Uint8Array(16).fill(0x11);
+  const IV_HEX = '00'.repeat(16);
+  const PLAIN_TS = new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x42, 0xf0, 0x25, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xff, 0x01, 0xff]); // 明文 TS 片段
+  const PLAIN_AD = new Uint8Array([0x47, 0x40, 0x11, 0x10, 0x00, 0x42, 0xf0, 0x25]); // 明文广告 TS 片段
+
+  /** 用真实 WebCrypto 加密一段明文，返回密文 ArrayBuffer */
+  async function encryptTs(): Promise<ArrayBuffer> {
+    const cryptoKey = await crypto.subtle.importKey('raw', KEY_BYTES, 'AES-CBC', false, ['encrypt']);
+    return crypto.subtle.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, cryptoKey, PLAIN_TS);
+  }
+
+  function segmentedPlaylist(): string {
+    return [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + IV_HEX,
+      '#EXTINF:4.0,',
+      'enc.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:5.0,',
+      'plain-ad.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + IV_HEX,
+      '#EXTINF:4.0,',
+      'enc2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+  }
+
+  it('明文段不被解密（旧实现会在此抛 OperationError），整集下载成功', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        if (url.endsWith('index.m3u8')) return okResponse(segmentedPlaylist(), { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('key.bin')) return okResponse(KEY_BYTES);
+        if (url.endsWith('enc.ts') || url.endsWith('enc2.ts')) return okResponse(await encryptTs(), { 'content-type': 'video/mp2t' });
+        if (url.endsWith('plain-ad.ts')) return okResponse(PLAIN_AD, { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+
+    const reports: number[] = [];
+    const result = await downloadToFile({
+      url: 'https://cdn.example.com/show/index.m3u8',
+      outputFile: out,
+      onProgress: (p) => reports.push(p.current),
+    });
+    expect(result.kind).toBe('hls');
+    expect(reports.at(-1)).toBe(3);
+    // 关键：包含明文段的这一集全程无异常，且三个分片都被推送（明文段原样推送）
+    const written = new Uint8Array(await fsp.readFile(out));
+    expect(written.length).toBe(3 * 4); // 假转封装器每片写 4 字节
+    // 密钥只按 URI 预取一次
+    expect(calls.filter((u) => u.endsWith('key.bin'))).toHaveLength(1);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('反证：同一批数据若把明文段也标成 AES-128（旧行为），必然解密失败并给出中文错误', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const broken = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x' + IV_HEX,
+      '#EXTINF:4.0,',
+      'plain-ad.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('index.m3u8')) return okResponse(broken, { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('key.bin')) return okResponse(KEY_BYTES);
+        return okResponse(PLAIN_AD, { 'content-type': 'video/mp2t' });
+      })
+    );
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out })
+    ).rejects.toThrow(/分片 1 解密失败/);
+    // 失败后清理临时文件
+    const files = (await fsp.readdir(dir)).filter((f) => f.includes('.part'));
+    expect(files).toEqual([]);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+});

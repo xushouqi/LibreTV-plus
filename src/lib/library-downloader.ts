@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parseM3u8FromText } from './m3u8-parse';
-import { decryptSegment } from './hls-crypto';
+import { collectSegmentKeys, decryptSegmentAtIndex } from './hls-crypto';
 import { StreamingTransmuxer } from './mp4-transmuxer';
 import { fetchWithSafeRedirects } from './fetch-utils';
 
@@ -168,22 +168,25 @@ export async function downloadToFile(
 
   if (parsed.byterange) throw new Error('该集使用 BYTERANGE 分片，暂不支持入库');
   if (parsed.hasMap) throw new Error('该集为 fMP4（EXT-X-MAP）分片，暂不支持入库');
-  if (parsed.aesConf && parsed.aesConf.method !== 'AES-128') {
-    throw new Error(`不支持的加密方式：${parsed.aesConf.method}`);
+  // 按分片收集加密配置：METHOD=NONE 的明文分片不在内；逐段换源/换密钥也要支持
+  const segmentKeys = collectSegmentKeys(parsed.segments);
+  const unsupported = segmentKeys.find((k) => k.method !== 'AES-128');
+  if (unsupported) {
+    throw new Error(`不支持的加密方式：${unsupported.method}`);
   }
 
   const total = parsed.segments.length;
   report({ current: 0, total, percentage: 0, status: 'downloading' });
 
-  // —— AES key 预取（同样走 SSRF 校验） ——
-  let aesKey: ArrayBuffer | undefined;
-  if (parsed.aesConf) {
-    const keyRes = await safeFetch(parsed.aesConf.uri, { Accept: '*/*' }, PROBE_TIMEOUT_MS, signal);
+  // —— AES key 预取（按 key URI 去重；同样走 SSRF 校验） ——
+  const aesKeys = new Map<string, ArrayBuffer>();
+  for (const keyConf of segmentKeys) {
+    const keyRes = await safeFetch(keyConf.uri, { Accept: '*/*' }, PROBE_TIMEOUT_MS, signal);
     if (!keyRes.ok) {
       await drain(keyRes);
       throw new Error(`解密密钥加载失败：HTTP ${keyRes.status}`);
     }
-    aesKey = await keyRes.arrayBuffer();
+    aesKeys.set(keyConf.uri, await keyRes.arrayBuffer());
   }
 
   // —— 下载并流式转封装 ——
@@ -207,10 +210,15 @@ export async function downloadToFile(
 
   try {
     for (let i = 1; i <= total; i++) {
-      const buffer = await fetchSegmentWithRetry(parsed.segments[i - 1].url, i, segmentTimeoutMs, signal);
+      const segment = parsed.segments[i - 1];
+      const buffer = await fetchSegmentWithRetry(segment.url, i, segmentTimeoutMs, signal);
       let data = buffer;
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(buffer, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
+      // 只有该分片自己带 KEY（AES-128 段）才解密；METHOD=NONE 的明文段（广告等）
+      // 保持原样推送——不能按整份清单的 aesConf 对所有分片一刀切
+      if (segment.key) {
+        const aesKey = aesKeys.get(segment.key.uri);
+        if (!aesKey) throw new Error(`分片 ${i} 缺少对应的解密密钥（${segment.key.uri}）`);
+        data = await decryptSegmentAtIndex(buffer, aesKey, segment.key.iv, parsed.mediaSequence, i - 1);
       }
       await transmuxer.pushAndTransmux(new Uint8Array(data));
       report({

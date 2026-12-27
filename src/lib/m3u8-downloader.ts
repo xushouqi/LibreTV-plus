@@ -1,7 +1,7 @@
 import { isProxiedUri, PROXY_BASE } from './m3u8';
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
-import { decryptSegment } from './hls-crypto';
+import { collectSegmentKeys, decryptSegment, decryptSegmentAtIndex } from './hls-crypto';
 
 export { decryptSegment };
 
@@ -161,14 +161,14 @@ export interface DownloadJobOptions {
 async function runStreamingJob(ctx: {
   parsed: ParsedPlaylist;
   format: 'TS' | 'MP4';
-  aesKey?: ArrayBuffer;
+  aesKeys: Map<string, ArrayBuffer>;
   target: DownloadJobOptions['target'];
   pause: PauseResumeController;
   signal: AbortSignal;
   total: number;
   report: (current: number, total: number, status: DownloadProgress['status']) => void;
 }): Promise<void> {
-  const { parsed, format, aesKey, target, pause, signal, total, report } = ctx;
+  const { parsed, format, aesKeys, target, pause, signal, total, report } = ctx;
   // MP4 转封装同样是流式的：push 一片立刻产出 fMP4 片段写出，无需聚合整集
   const transmuxer =
     format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
@@ -178,8 +178,12 @@ async function runStreamingJob(ctx: {
     const buffer = await fetchSegmentWithRetry(parsed.segments[i - 1].url, i, signal);
     if (!buffer) return;
     let data: ArrayBuffer = buffer;
-    if (aesKey && parsed.aesConf) {
-      data = await decryptSegment(buffer, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
+    // 按分片自己的 KEY 解密：METHOD=NONE 的明文段（广告等）不能解
+    const segKey = parsed.segments[i - 1].key;
+    if (segKey) {
+      const aesKey = aesKeys.get(segKey.uri);
+      if (!aesKey) throw new Error(`分片 ${i} 缺少对应的解密密钥`);
+      data = await decryptSegmentAtIndex(buffer, aesKey, segKey.iv, parsed.mediaSequence, i - 1);
     }
     if (transmuxer) await transmuxer.pushAndTransmux(new Uint8Array(data));
     else await target.write(new Uint8Array(data));
@@ -261,17 +265,19 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   report(0, total, 'downloading');
 
   // —— AES key 预取 ——
-  let aesKey: ArrayBuffer | undefined;
-  if (parsed.aesConf) {
-    const res = await fetch(parsed.aesConf.uri, { signal: jobSignal });
+  // 按 key URI 去重预取（同一集可能含多个 KEY；METHOD=NONE 段不在此列）
+  const aesKeys = new Map<string, ArrayBuffer>();
+  for (const keyConf of collectSegmentKeys(parsed.segments)) {
+    if (keyConf.method !== 'AES-128') throw new Error(`不支持的加密方式：${keyConf.method}`);
+    const res = await fetch(keyConf.uri, { signal: jobSignal });
     if (!res.ok) throw new Error(`解密密钥加载失败：HTTP ${res.status}`);
-    aesKey = await res.arrayBuffer();
+    aesKeys.set(keyConf.uri, await res.arrayBuffer());
   }
 
   // —— 无 Cache Storage（HTTP 页面 / 老浏览器）：退化为串行「边下边写」 ——
   // 没有断点、并发为 1，但功能可用；原先这条路径是直接失败的
   if (!supportsChunkCache()) {
-    await runStreamingJob({ parsed, format, aesKey, target, pause, signal: jobSignal, total, report });
+    await runStreamingJob({ parsed, format, aesKeys, target, pause, signal: jobSignal, total, report });
     if (!jobSignal.aborted) report(total, total, 'done');
     return;
   }
@@ -341,8 +347,11 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
       let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
+      const segKey = parsed.segments[i - 1].key;
+      if (segKey) {
+        const aesKey = aesKeys.get(segKey.uri);
+        if (!aesKey) throw new Error(`分片 ${i} 缺少对应的解密密钥`);
+        data = await decryptSegmentAtIndex(data, aesKey, segKey.iv, parsed.mediaSequence, i - 1);
       }
       await transmuxer.pushAndTransmux(new Uint8Array(data));
     }
@@ -354,8 +363,11 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
       let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
+      const segKey = parsed.segments[i - 1].key;
+      if (segKey) {
+        const aesKey = aesKeys.get(segKey.uri);
+        if (!aesKey) throw new Error(`分片 ${i} 缺少对应的解密密钥`);
+        data = await decryptSegmentAtIndex(data, aesKey, segKey.iv, parsed.mediaSequence, i - 1);
       }
       await target.write(new Uint8Array(data));
     }

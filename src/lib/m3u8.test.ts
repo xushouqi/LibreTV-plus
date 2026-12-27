@@ -309,3 +309,87 @@ describe('parseM3u8Playlist · 片头广告剔除', () => {
     expect(parsed.segments).toHaveLength(2);
   });
 });
+
+describe('parseM3u8Playlist · 分段加密（AES-128 与 METHOD=NONE 交替）', () => {
+  // 实测 360 资源（vod1.maowushi.com）的结构：全片 AES-128，中间与片尾各插入
+  // DISCONTINUITY + METHOD=NONE 的明文广告段（4 片 · 17.6s）。旧实现只保留最后一个
+  // 加密 KEY 并对全片一刀切解密，遇到明文分片会在 WebCrypto 抛
+  // OperationError（The operation failed for an operation-specific reason）。
+  const SEGMENTED = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-KEY:METHOD=AES-128,URI="/key.bin",IV=0x00000000000000000000000000000000',
+    '#EXTINF:2,', 'a0.ts',
+    '#EXTINF:2,', 'a1.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-KEY:METHOD=NONE',
+    '#EXTINF:5,', 'ad0.ts',
+    '#EXTINF:5,', 'ad1.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-KEY:METHOD=AES-128,URI="/key.bin",IV=0x00000000000000000000000000000000',
+    '#EXTINF:2,', 'b0.ts',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-KEY:METHOD=NONE',
+    '#EXTINF:5,', 'tail-ad.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  it('按分片记录 KEY：加密分片带 key，METHOD=NONE 之后的明文分片不带 key', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SEGMENTED, { status: 200 })));
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/show/index.m3u8', 0, undefined, { stripLeadAd: false });
+
+    expect(parsed.segments.map((s) => s.url)).toEqual([
+      'https://cdn.example.com/show/a0.ts',
+      'https://cdn.example.com/show/a1.ts',
+      'https://cdn.example.com/show/ad0.ts',
+      'https://cdn.example.com/show/ad1.ts',
+      'https://cdn.example.com/show/b0.ts',
+      'https://cdn.example.com/show/tail-ad.ts',
+    ]);
+    // 加密段（a0/a1/b0）保留绝对化后的 key，明文段（ad0/ad1/tail-ad）无 key
+    expect(parsed.segments[0].key?.uri).toBe('https://cdn.example.com/key.bin');
+    expect(parsed.segments[1].key?.uri).toBe('https://cdn.example.com/key.bin');
+    expect(parsed.segments[2].key).toBeUndefined();
+    expect(parsed.segments[3].key).toBeUndefined();
+    expect(parsed.segments[4].key?.uri).toBe('https://cdn.example.com/key.bin');
+    expect(parsed.segments[5].key).toBeUndefined();
+    // 兼容字段仍在（最后一次出现的加密 KEY）
+    expect(parsed.aesConf?.uri).toBe('https://cdn.example.com/key.bin');
+  });
+
+  it('METHOD=NONE 恢复明文后，后续 AES-128 重新生效（清除旧 KEY 而非忽略该行）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SEGMENTED, { status: 200 })));
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/show/index.m3u8', 0, undefined, { stripLeadAd: false });
+    const byUrl = new Map(parsed.segments.map((s) => [s.url.split('/').pop(), s]));
+    expect(byUrl.get('a0.ts')?.key).toBeDefined();
+    expect(byUrl.get('ad0.ts')?.key).toBeUndefined();
+    expect(byUrl.get('b0.ts')?.key).toBeDefined();
+    expect(byUrl.get('tail-ad.ts')?.key).toBeUndefined();
+  });
+
+  it('collectSegmentKeys 按 URI 去重，明文段不计入', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(SEGMENTED, { status: 200 })));
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/show/index.m3u8', 0, undefined, { stripLeadAd: false });
+    const { collectSegmentKeys } = await import('./hls-crypto');
+    const keys = collectSegmentKeys(parsed.segments);
+    expect(keys).toHaveLength(1);
+    expect(keys[0].uri).toBe('https://cdn.example.com/key.bin');
+    expect(keys[0].method).toBe('AES-128');
+  });
+
+  it('全片 AES-128（无 METHOD=NONE）时每个分片都带 key（回归旧行为）', async () => {
+    const allEnc = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXTINF:4,', 's0.ts',
+      '#EXTINF:4,', 's1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(allEnc, { status: 200 })));
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8');
+    expect(parsed.segments.every((s) => s.key?.uri === 'https://cdn.example.com/key.bin')).toBe(true);
+    expect(parsed.aesConf?.uri).toBe('https://cdn.example.com/key.bin');
+  });
+});

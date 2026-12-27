@@ -15,6 +15,17 @@ export interface ParsedSegment {
   url: string;
   /** EXTINF 时长（秒）；缺失时为 0 */
   duration: number;
+  /**
+   * 该分片生效的加密配置（按 HLS 语义：EXT-X-KEY 声明后对其后所有分片生效，
+   * 直到遇到下一个 EXT-X-KEY，METHOD=NONE 表示恢复明文）。**缺省 = 该分片为明文**。
+   *
+   * 不能只看整份清单的 `aesConf`：部分源站会在正片中间/片尾插入
+   * `#EXT-X-KEY:METHOD=NONE` 的明文广告段（实测 360 资源 vod1.maowushi.com
+   * 全片 AES-128，却夹着 3 组 4 片明文广告，且在片尾收尾）。若对所有分片
+   * 一律解密，遇到第一个明文分片就会在 WebCrypto 抛
+   * `The operation failed for an operation-specific reason`。
+   */
+  key?: AesConf;
 }
 
 export interface ParsedVariant {
@@ -34,7 +45,11 @@ export interface ParsedPlaylist {
   /** master 播放列表时非空（已按 preferredHeight 选档） */
   variants?: ParsedVariant[];
   segments: ParsedSegment[];
-  /** AES-128 解密参数；method=NONE 时为 undefined */
+  /**
+   * 全片沿用的 AES-128 解密参数（清单里最后一次出现的加密 KEY）；method=NONE 时为
+   * undefined。**仅作兼容保留**：分片段落加密/明文由每个 `ParsedSegment.key` 决定，
+   * 下载解密必须按分片读取，不能再用它一刀切（见 ParsedSegment.key 注释）。
+   */
   aesConf?: AesConf;
   /** 出现 EXT-X-BYTERANGE：分片为原文件切片，无法独立缓存，该集禁用缓存 */
   byterange: boolean;
@@ -164,6 +179,11 @@ async function parsePlaylistText(
   // —— media：分片 / 时长 / AES / BYTERANGE / MAP ——
   const segments: ParsedSegment[] = [];
   let aesConf: AesConf | undefined;
+  // 按 HLS 语义滚动维护「当前生效的 KEY」：EXT-X-KEY 对其后所有分片生效，直到下一个
+  // EXT-X-KEY 覆盖它。METHOD=NONE 把当前 KEY 清空（其后的分片是明文）。
+  // 旧实现只保留「最后一次出现的 KEY」并对全片一刀切解密，遇到分段加密 + 中途/片尾
+  // 明文广告段的源（360 资源）必在第一个明文分片处解密失败。
+  let activeKey: AesConf | undefined;
   let byterange = false;
   let hasMap = false;
   let pendingDuration = 0;
@@ -171,9 +191,18 @@ async function parsePlaylistText(
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-KEY')) {
-      // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
+      const method = line.match(/METHOD=([^,]+)/)?.[1];
+      if (method === 'NONE') {
+        // 恢复明文：不是「忽略这一行」，必须清掉此前生效的 KEY
+        activeKey = undefined;
+        continue;
+      }
       const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, base) };
+      if (conf) {
+        activeKey = { ...conf, uri: makeAbsolute(conf.uri, base) };
+        // 整份清单里最后一次出现的加密 KEY（兼容旧字段 aesConf）
+        aesConf = activeKey;
+      }
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
@@ -189,7 +218,12 @@ async function parsePlaylistText(
       continue;
     }
     if (!line || line.startsWith('#')) continue;
-    segments.push({ url: makeAbsolute(line, base), duration: pendingDuration });
+    segments.push({
+      url: makeAbsolute(line, base),
+      duration: pendingDuration,
+      // 只有加密分片挂 key；明文分片保持 undefined（不加多余字段，旧断言不变）
+      ...(activeKey ? { key: activeKey } : {}),
+    });
     pendingDuration = 0;
   }
   if (!segments.length) throw new Error('m3u8 未解析到分片');

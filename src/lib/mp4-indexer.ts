@@ -200,6 +200,15 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+/**
+ * 让出事件循环：索引化用的是同步文件读写（fs.readSync/writeSync），
+ * 若一路同步跑完，单集 1GB 会把整个 Node 进程卡住 ~10 秒（期间所有 HTTP 请求、播放流全部无响应）。
+ * 在扫描/拷贝循环中周期性 await 一次，把 CPU/IO 切片还给其它请求。
+ */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /** 同步读指定区间（fd 已打开）；处理短读 */
 function readExact(fd: number, buf: Buffer, len: number, pos: number): number {
   let got = 0;
@@ -275,6 +284,7 @@ export async function indexFragmentedMp4(
       let cachedPos = -1;
       while (pos + 8 <= fileSize) {
         throwIfAborted(opts?.signal);
+        if (top.length % 256 === 0) await yieldToEventLoop();
         let boxBuf: Buffer;
         if (pos + 16 <= SCAN_BUF) {
           if (cachedPos !== 0) {
@@ -522,8 +532,14 @@ export async function indexFragmentedMp4(
         break;
       }
       moofCount += 1;
-      if (opts?.onProgress && (mi % 64 === 0 || mi === totalMoofs - 1)) {
-        opts.onProgress({ ratio: (mi + 1) / totalMoofs * 0.6, phase: 'scan' });
+      if (mi % 64 === 0) {
+        if (opts?.onProgress) {
+          opts.onProgress({ ratio: ((mi + 1) / totalMoofs) * 0.6, phase: 'scan' });
+        }
+        await yieldToEventLoop();
+      }
+      if (opts?.onProgress && mi === totalMoofs - 1) {
+        opts.onProgress({ ratio: 0.6, phase: 'scan' });
       }
     }
 
@@ -721,6 +737,8 @@ export async function indexFragmentedMp4(
           if (opts?.onProgress) {
             opts.onProgress({ ratio: 0.6 + (copied / payloadTotal) * 0.4, phase: 'write' });
           }
+          // 每拷完一个 8MB 块让出事件循环，避免长时间独占进程
+          await yieldToEventLoop();
         }
       }
       fs.fsyncSync(outFd);

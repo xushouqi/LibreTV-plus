@@ -15,6 +15,7 @@ import { downloadToFile, type ServerDownloadProgress } from './library-downloade
 import { notifyJellyfinUpdate, testJellyfinConnection } from './jellyfin';
 import { fetchWithSafeRedirects } from './fetch-utils';
 import { ensureSubscriptionScheduler } from './library-subscriptions';
+import { invalidateLibraryIndex } from './library-index';
 import { MAX_LIBRARY_BATCH_EPISODES } from './library-types';
 import type {
   CreateLibraryBatchRequest,
@@ -669,6 +670,14 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
         return;
       }
     }
+    // 先清理临时文件，再翻 failed 终态：状态对外可见时磁盘已经清理完（避免测试/界面看到 failed 但残留 .part）
+    retainTmp = keepCache;
+    if (!keepCache) {
+      await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
+    } else {
+      // 保留分段缓存，只清掉不完整的 .part 视频文件
+      await fsp.rm(`${tmpVideoAbs}.part.mp4`, { force: true }).catch(() => {});
+    }
     // 自动重试用尽或确定性失败：进入 failed 终态
     const retriesUsed = task.autoRetries ?? 0;
     task.status = 'failed';
@@ -680,13 +689,6 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
     task.nextRetryAt = undefined;
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
-    retainTmp = keepCache;
-    if (!keepCache) {
-      await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
-    } else {
-      // 保留分段缓存，只清掉不完整的 .part 视频文件
-      await fsp.rm(`${tmpVideoAbs}.part.mp4`, { force: true }).catch(() => {});
-    }
     await persistTasks();
   };
 
@@ -786,6 +788,8 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
     task.updatedAt = Date.now();
     task.durationSeconds = Math.round(result.durationSeconds || 0) || undefined;
     await persistTasks();
+    // 目录索引有 15s 缓存：入库完成立刻失效，媒体库浏览页/播放页马上能看到新文件
+    invalidateLibraryIndex();
 
     // 3) 通知 Jellyfin（失败不改变入库成功状态，仅记录错误供界面提示）
     if (cfg.jellyfin.url && cfg.jellyfin.apiKey) {

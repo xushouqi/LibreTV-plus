@@ -199,3 +199,49 @@ export const LIBRARY_KIND_LABEL: Record<LibraryKind, string> = {
   tv: '剧集',
   variety: '综艺',
 };
+
+/** —— 媒体库浏览（GET /api/library/browse） —— */
+
+/** 媒体库浏览：单个可播放文件（电影只有 1 条，剧集/综艺每集 1 条） */
+export interface LibraryBrowseEpisode {
+  /** 集号（1 起；电影为 1） */
+  episode: number;
+  /** 季号（1 起；电影为 0） */
+  season: number;
+  /** 直接可播放地址（/api/library/file?path=...） */
+  url: string;
+  /** 相对 LIBRARY_ROOT 的路径 */
+  outputPath: string;
+  /** 单集标题（有才给出，否则显示「第N集」） */
+  title?: string;
+  size: number;
+  durationSeconds?: number;
+}
+
+/** 媒体库浏览：一部影片 / 一部剧（综艺） */
+export interface LibraryBrowseItem {
+  /** 稳定 ID：电影为 `movie:<outputPath>`，剧集/综艺为 `<kind>:<剧名目录>` */
+  id: string;
+  kind: LibraryKind;
+  title: string;
+  showName?: string;
+  year?: string;
+  /** 电影在合集目录里的上级目录（相对 movies） */
+  folder?: string;
+  desc?: string;
+  actors: string[];
+  director?: string;
+  genres: string[];
+  area?: string;
+  /** 封面：本地 `/api/library/poster?path=...` 或外链 http(s) 海报 */
+  posterUrl?: string;
+  updatedAt?: number;
+  size: number;
+  episodes: LibraryBrowseEpisode[];
+}
+
+export interface LibraryBrowseResponse {
+  enabled: boolean;
+  items: LibraryBrowseItem[];
+  scannedAt: number;
+}

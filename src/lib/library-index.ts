@@ -1,6 +1,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getLibraryConfig, isLibraryEnabled } from './library-config';
+import { isLibraryPosterFileName } from './library-file';
 import type { LibraryKind } from './library-types';
 
 /**
@@ -15,13 +16,16 @@ import type { LibraryKind } from './library-types';
  *   tv/<剧名 (年份)>/Season NN/<剧名 (年份)> - SxxExx.mp4
  *   variety/<节目名 (年份)>/Season NN/<节目名 (年份)> - SxxExx.mp4
  *
- * 人工整理的旧目录也要能用：剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`），
- * 只要 mp4 文件名里带 SxxExx 就能识别季集（没有 Season NN 时季号取文件名里的）。
+ * 人工整理的目录也要能用：
+ *   - movies 允许递归子目录（合集目录如 `movies/漫威宇宙电影系列合集/第1阶段 无限传奇/01.钢铁侠.mp4`），
+ *     也允许直接放在 movies 根目录的散文件；
+ *   - 剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`），只要 mp4 文件名里带 SxxExx 就能识别季集
+ *     （没有 Season NN 时季号取文件名里的）。
  */
 
 export interface LibraryIndexEntry {
   kind: LibraryKind;
-  /** 目录名（展示名，可能带年份后缀，如「三体 (2023)」） */
+  /** 目录名（展示名，可能带年份后缀，如「三体 (2023)」；电影为相对 movies 的目录名，顶层散文件为空串） */
   showName: string;
   /** 去掉年份后缀的归一化片名（用于与播放页标题匹配） */
   baseName: string;
@@ -31,24 +35,40 @@ export interface LibraryIndexEntry {
   episode: number;
   /** 相对 LIBRARY_ROOT 的文件路径 */
   outputPath: string;
+  /** 文件大小（字节） */
   size: number;
+  /** 最近修改时间（毫秒） */
+  mtimeMs: number;
+  /** 同目录封面文件的相对路径（仅 movies 条目在扫描时填充；无封面缺省） */
+  posterPath?: string;
+}
+
+export interface LibraryIndexSnapshot {
+  entries: LibraryIndexEntry[];
+  /** 各媒体目录下发现的封面文件（相对路径，按目录扫描顺序） */
+  posters: Array<{ dir: string; relPath: string }>;
 }
 
 interface IndexCache {
   /** 索引所属的媒体库根目录：根目录变化时必须重建（测试与多实例共用进程时尤为重要） */
   root: string;
   entries: LibraryIndexEntry[];
+  posters: Array<{ dir: string; relPath: string }>;
   builtAt: number;
-  building: Promise<LibraryIndexEntry[]> | null;
+  building: Promise<LibraryIndexSnapshot> | null;
 }
 
 const GLOBAL_KEY = '__libretv_library_index__';
 const TTL_MS = 15_000;
 const EPISODE_RE = /S(\d{1,3})E(\d{1,4})/i;
+/** movies 递归深度上限（避免深目录拖慢扫描） */
+const MOVIES_MAX_DEPTH = 4;
+/** tv/variety 剧名目录内递归深度上限 */
+const SHOW_MAX_DEPTH = 4;
 
 function getCache(): IndexCache {
   const g = globalThis as unknown as Record<string, IndexCache | undefined>;
-  if (!g[GLOBAL_KEY]) g[GLOBAL_KEY] = { root: '', entries: [], builtAt: 0, building: null };
+  if (!g[GLOBAL_KEY]) g[GLOBAL_KEY] = { root: '', entries: [], posters: [], builtAt: 0, building: null };
   return g[GLOBAL_KEY]!;
 }
 
@@ -73,49 +93,94 @@ async function readDirSafe(dir: string) {
   }
 }
 
-async function scanLibrary(root: string): Promise<LibraryIndexEntry[]> {
+async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
   const entries: LibraryIndexEntry[] = [];
-  if (!root) return entries;
+  const posters: Array<{ dir: string; relPath: string }> = [];
+  if (!root) return { entries, posters };
 
-  // —— 电影：movies/<片名 (年份)>/<文件>.mp4 ——
-  for (const show of await readDirSafe(path.join(root, 'movies'))) {
-    if (!show.isDirectory() || show.name.startsWith('.')) continue;
-    const showDir = path.join(root, 'movies', show.name);
-    for (const file of await readDirSafe(showDir)) {
-      if (!file.isFile() || file.name.startsWith('.') || !/\.mp4$/i.test(file.name)) continue;
-      const stat = await fsp.stat(path.join(showDir, file.name)).catch(() => null);
+  // —— 电影：movies/ 下递归（深度 ≤ MOVIES_MAX_DEPTH，根目录散文件也算） ——
+  const walkMovies = async (
+    absDir: string,
+    relDir: string,
+    showName: string,
+    depth: number,
+    posterPath: string | undefined
+  ): Promise<void> => {
+    const items = await readDirSafe(absDir);
+    let currentPoster = posterPath;
+    if (relDir) {
+      const found = items.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
+      if (found) {
+        const posterRel = `movies/${relDir}/${found.name}`;
+        posters.push({ dir: `movies/${relDir}`, relPath: posterRel });
+        currentPoster = posterRel;
+      }
+    }
+    for (const item of items) {
+      if (item.name.startsWith('.')) continue;
+      const abs = path.join(absDir, item.name);
+      if (item.isDirectory()) {
+        if (depth < MOVIES_MAX_DEPTH) {
+          // showName 只在进入 movies 下第一层目录时定一次（顶层影片目录名），深层子目录沿用
+          await walkMovies(
+            abs,
+            relDir ? `${relDir}/${item.name}` : item.name,
+            showName || item.name,
+            depth + 1,
+            currentPoster
+          );
+        }
+        continue;
+      }
+      if (!item.isFile() || !/\.mp4$/i.test(item.name)) continue;
+      const stat = await fsp.stat(abs).catch(() => null);
       if (!stat?.isFile()) continue;
+      const relPath = `${relDir ? `${relDir}/` : ''}${item.name}`;
+      // 展示名：有影片目录时用顶层影片目录名；顶层散文件用文件名（去扩展名）
+      const displayName = showName || item.name.replace(/\.mp4$/i, '');
       entries.push({
         kind: 'movie',
-        showName: show.name,
-        baseName: baseNameOfShowDir(show.name),
+        // 有影片目录时记录「顶层影片目录名」，用于 browse 的合集兜底命名；showName 为空表示顶层散文件
+        showName: showName,
+        baseName: baseNameOfShowDir(displayName),
         season: 0,
         episode: 0,
-        outputPath: `movies/${show.name}/${file.name}`,
+        outputPath: `movies/${relPath}`,
         size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        posterPath: currentPoster,
       });
     }
-  }
+  };
+  await walkMovies(path.join(root, 'movies'), '', '', 0, undefined);
 
   // —— 剧集 / 综艺：tv|variety/<片名 (年份)>/[任意子目录/]文件 SxxExx.mp4 ——
   for (const kind of ['tv', 'variety'] as const) {
     for (const show of await readDirSafe(path.join(root, kind))) {
       if (!show.isDirectory() || show.name.startsWith('.')) continue;
       const showDir = path.join(root, kind, show.name);
-      // 递归收集该剧下的 mp4（限 4 层，避免深目录拖慢扫描）
+      const showRel = `${kind}/${show.name}`;
+      // 递归收集该剧下的 mp4（限 SHOW_MAX_DEPTH 层，避免深目录拖慢扫描）
       const files: Array<{ relDir: string; name: string; abs: string }> = [];
       const walk = async (dir: string, relDir: string, depth: number): Promise<void> => {
-        for (const item of await readDirSafe(dir)) {
+        const items = await readDirSafe(dir);
+        for (const item of items) {
           if (item.name.startsWith('.')) continue;
           const abs = path.join(dir, item.name);
           if (item.isDirectory()) {
-            if (depth < 4) await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
+            if (depth < SHOW_MAX_DEPTH) {
+              await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
+            }
           } else if (item.isFile() && /\.mp4$/i.test(item.name)) {
             files.push({ relDir, name: item.name, abs });
           }
         }
       };
       await walk(showDir, '', 0);
+      // 剧目录下的海报（剧名目录一层）
+      const dirItems = await readDirSafe(showDir);
+      const showPoster = dirItems.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
+      if (showPoster) posters.push({ dir: showRel, relPath: `${showRel}/${showPoster.name}` });
       for (const f of files) {
         const epMatch = EPISODE_RE.exec(f.name);
         if (!epMatch) continue;
@@ -132,40 +197,51 @@ async function scanLibrary(root: string): Promise<LibraryIndexEntry[]> {
           baseName: baseNameOfShowDir(show.name),
           season: Number(epMatch[1]) || (seasonFromDir ? Number(seasonFromDir[1]) : 1) || 1,
           episode: Number(epMatch[2]) || 0,
-          outputPath: `${kind}/${show.name}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
+          outputPath: `${showRel}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
           size: stat.size,
+          mtimeMs: stat.mtimeMs,
         });
       }
     }
   }
 
-  return entries;
+  return { entries, posters };
 }
 
-/** 读取媒体库文件索引（15s 进程内缓存；强制刷新传 force） */
-export async function getLibraryIndex(opts?: { force?: boolean }): Promise<LibraryIndexEntry[]> {
-  if (!isLibraryEnabled()) return [];
+async function getLibraryIndexSnapshot(opts?: { force?: boolean }): Promise<LibraryIndexSnapshot> {
+  if (!isLibraryEnabled()) return { entries: [], posters: [] };
   const cache = getCache();
   const now = Date.now();
   const root = getLibraryConfig().root;
   const fresh = cache.builtAt > 0 && cache.root === root && now - cache.builtAt < TTL_MS;
   if (!opts?.force && fresh) {
-    return cache.entries;
+    return { entries: cache.entries, posters: cache.posters };
   }
   if (cache.building && cache.root === root) return cache.building;
   cache.root = root;
   cache.building = scanLibrary(root)
-    .then((list) => {
-      cache.entries = list;
+    .then((snap) => {
+      cache.entries = snap.entries;
+      cache.posters = snap.posters;
       cache.builtAt = Date.now();
-      return list;
+      return snap;
     })
     .catch(() => {
       // 扫描失败返回上一次结果（不刷新 builtAt，下次会重试）
-      return cache.entries;
+      return { entries: cache.entries, posters: cache.posters };
     })
     .finally(() => {
       cache.building = null;
     });
   return cache.building;
+}
+
+/** 读取媒体库文件索引（15s 进程内缓存；强制刷新传 force） */
+export async function getLibraryIndex(opts?: { force?: boolean }): Promise<LibraryIndexEntry[]> {
+  return (await getLibraryIndexSnapshot(opts)).entries;
+}
+
+/** 读取媒体库索引与封面清单（browse 接口用） */
+export async function getLibraryIndexWithPosters(opts?: { force?: boolean }): Promise<LibraryIndexSnapshot> {
+  return getLibraryIndexSnapshot(opts);
 }

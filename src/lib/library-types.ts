@@ -217,3 +217,55 @@ export interface CreateLibrarySubscriptionRequest {
 export interface LibrarySubscriptionsResponse {
   subscriptions: LibrarySubscription[];
 }
+
+/** 媒体库浏览：单个可播放文件（电影只有 1 条，剧集/综艺每集 1 条） */
+export interface LibraryBrowseEpisode {
+  /** 集号（1 起；电影为 1） */
+  episode: number;
+  /** 季号（1 起；电影为 0） */
+  season: number;
+  /** 直接可播放地址（/api/library/file?path=...） */
+  url: string;
+  /** 相对 LIBRARY_ROOT 的路径 */
+  outputPath: string;
+  /** 单集标题（任务或 NFO 里有才给出，否则前端显示「第N集」） */
+  title?: string;
+  /** 文件大小（字节） */
+  size: number;
+  /** 时长（秒，已知时） */
+  durationSeconds?: number;
+}
+
+/** 媒体库浏览：一部影片 / 一部剧（综艺） */
+export interface LibraryBrowseItem {
+  /** 稳定 ID：电影为 `movie:<outputPath>`，剧集/综艺为 `<kind>:<剧名目录>` */
+  id: string;
+  kind: LibraryKind;
+  /** 展示标题（不带年份；剧集/综艺为去掉年份的片名，电影为片名/文件名清洗后） */
+  title: string;
+  /** 剧集/综艺的媒体库目录名（带年份，如「两京十五日 (2026)」）；电影为空 */
+  showName?: string;
+  year?: string;
+  /** 电影在合集目录里的上级目录（相对 movies 的路径，如「漫威纪录片/《传奇》」） */
+  folder?: string;
+  desc?: string;
+  actors: string[];
+  director?: string;
+  genres: string[];
+  area?: string;
+  /** 封面地址：本地 `/api/library/poster?path=...` 或外链 http(s) 海报；无封面时缺省 */
+  posterUrl?: string;
+  /** 最近更新时间（毫秒） */
+  updatedAt?: number;
+  /** 条目总大小（字节） */
+  size: number;
+  /** 可播放文件列表（电影只有 1 条） */
+  episodes: LibraryBrowseEpisode[];
+}
+
+/** GET /api/library/browse 响应 */
+export interface LibraryBrowseResponse {
+  enabled: boolean;
+  items: LibraryBrowseItem[];
+  scannedAt: number;
+}

@@ -33,6 +33,7 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { isDirectMediaUrl } from '@/lib/library-match';
+import { LIBRARY_PLAYBACK_SOURCE_KEY } from '@/lib/library-browse-client';
 import type { AuthStatusResponse } from '@/lib/types';
 import { qualityKey } from '@/lib/quality';
 import {
@@ -67,9 +68,15 @@ function WatchContent() {
 
   const sourceKey = searchParams.get('source') || '';
   const vodId = searchParams.get('id') || '';
-  const directUrl = searchParams.get('url') || '';
+  /** 媒体库内播放模式：/library 页点条目后进入（不查点播详情、不做缓存替换、隐藏下载/入库/换源） */
+  const isLibrarySource = sourceKey === LIBRARY_PLAYBACK_SOURCE_KEY;
+  // 库内播放：历史记录重进时可能只有 id（文件地址），没有 url 参数时用 id 兜底
+  const directUrl =
+    searchParams.get('url') || (isLibrarySource && /^\/api\/library\/file\?/.test(vodId) ? vodId : '');
   const titleParam = searchParams.get('title') || '';
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
+  /** 库内播放的当前集号（1 起，来自 /library 传的 ep 参数） */
+  const libraryEpisode = parseInt(searchParams.get('ep') || '1', 10) || 1;
 
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
@@ -109,21 +116,29 @@ function WatchContent() {
     };
   }, [skipPanelOpen]);
 
-  const source = resolveSource(store, sourceKey, {
-    url: searchParams.get('sourceUrl') || undefined,
-    detail: searchParams.get('detail') || undefined,
-  });
+  const source = resolveSource(
+    store,
+    sourceKey,
+    isLibrarySource
+      ? { url: 'https://library.local', name: '媒体库' }
+      : {
+          url: searchParams.get('sourceUrl') || undefined,
+          detail: searchParams.get('detail') || undefined,
+        }
+  );
 
-  // 详情查询：无 id（纯直连链接分享）时跳过
+  // 详情查询：无 id（纯直连链接分享）或媒体库播放（本地文件没有点播详情）时跳过
   const detailQuery = useQuery({
     queryKey: ['detail', sourceKey, vodId, source?.url],
     queryFn: ({ signal }) => api.detail(vodId, source!, signal),
-    enabled: Boolean(source && vodId && verified),
+    enabled: Boolean(source && vodId && verified && !isLibrarySource),
     staleTime: 5 * 60_000,
   });
 
   const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
   const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
+  /** 页面标题：剧集/综艺多集时拼「第N集」（库内播放用 URL 里的 ep） */
+  const displayTitle = isLibrarySource && libraryEpisode > 1 ? `${videoTitle} 第${libraryEpisode}集` : videoTitle;
 
   // 当前播放地址：优先取剧集列表中的当前集，其次直连 URL 参数
   const currentUrl = useMemo(() => {
@@ -165,7 +180,9 @@ function WatchContent() {
         episodes: episodes.length > 0 ? episodes.map((url, i) => ({ episode: i + 1, url })) : [],
         url: directUrl || undefined,
       }),
-    enabled: Boolean(verified && libraryEnabled && cacheTitles.length > 0 && (episodes.length > 0 || directUrl)),
+    enabled: Boolean(
+      verified && libraryEnabled && !isLibrarySource && cacheTitles.length > 0 && (episodes.length > 0 || directUrl)
+    ),
     staleTime: 15_000,
     // 该片还有入库任务在下载：每 4 秒刷新，下载完成的那一集自动切到媒体库缓存
     refetchInterval: (query) => (query.state.data?.active ? 4000 : false),
@@ -177,15 +194,16 @@ function WatchContent() {
 
   // 无剧集列表（纯直连链接）时：按当前直连地址/片名找是否已入库
   const directLibraryUrl = useMemo(() => {
-    if (!libraryEnabled || episodes.length > 0 || !directUrl) return null;
+    if (!libraryEnabled || isLibrarySource || episodes.length > 0 || !directUrl) return null;
     return playableByEpisode['1'] ?? null;
-  }, [libraryEnabled, episodes.length, directUrl, playableByEpisode]);
+  }, [libraryEnabled, isLibrarySource, episodes.length, directUrl, playableByEpisode]);
 
-  // 当前集命中的媒体库文件地址（仅在服务端启用入库时才有值）
+  // 当前集命中的媒体库文件地址（仅在服务端启用入库且非库内播放时才有值）
   const libraryUrlForCurrent = useMemo(() => {
+    if (isLibrarySource) return null;
     if (episodes.length > 0) return playableByEpisode[String(currentIndex + 1)] ?? null;
     return directLibraryUrl;
-  }, [episodes.length, playableByEpisode, currentIndex, directLibraryUrl]);
+  }, [isLibrarySource, episodes.length, playableByEpisode, currentIndex, directLibraryUrl]);
 
   // 缓存文件是否还在：入库后文件可能被手动删除/移动，这里 HEAD 探测一次，不在则回退源站
   const libraryProbe = useQuery({
@@ -198,8 +216,13 @@ function WatchContent() {
   // 探测未返回时先用缓存（乐观），返回 false 立即回退源站
   const libraryCacheUrl =
     libraryUrlForCurrent && libraryProbe.data !== false ? libraryUrlForCurrent : null;
+  /** 源站播放自动命中媒体库缓存 */
   const isLibraryPlayback = Boolean(libraryCacheUrl);
-  // 实际交给播放器的地址：命中媒体库缓存则播本地文件，否则播源站
+  /** 当前是媒体库内播放（/library 进来的本地文件） */
+  const isLibraryOnlyPlayback = isLibrarySource && Boolean(currentUrl);
+  /** 展示「媒体库」徽标（两种媒体库播放都算） */
+  const showLibraryBadge = isLibraryPlayback || isLibraryOnlyPlayback;
+  // 实际交给播放器的地址：命中媒体库缓存则播本地文件，否则播源站 / 库内直连
   const playbackUrl = libraryCacheUrl || currentUrl;
 
   // 剧集列表角标：已入库（有缓存）的集
@@ -247,7 +270,7 @@ function WatchContent() {
     return entry?.position ?? 0;
   }, [searchParams, sourceKey, vodId, currentIndex]);
 
-  // 写入观看历史（进入页面即记录，进度后续增量更新）
+  // 写入观看历史（进入页面即记录，进度后续增量更新）；库内播放同样记录（sourceKey=library）
   useEffect(() => {
     if (!verified || !sourceKey || !currentUrl) return;
     const timer = setTimeout(() => {
@@ -343,8 +366,9 @@ function WatchContent() {
   // 首次渲染先等入库任务拉完：否则播放器会先用源站地址起播、任务到达后又切到缓存地址重启一次。
   // 一旦播放器已经挂载过，后续任务列表刷新/状态晚到都不得再把播放器卸载重建（会黑屏丢进度）。
   const libraryResolving =
-    statusQuery.isLoading ||
+    (statusQuery.isLoading && !isLibrarySource) ||
     (Boolean(libraryEnabled) &&
+      !isLibrarySource &&
       cacheTitles.length > 0 &&
       (episodes.length > 0 || Boolean(directUrl)) &&
       playableQuery.isLoading);
@@ -383,51 +407,58 @@ function WatchContent() {
           <BackButton />
           <HomeButton />
           <div className="min-w-0">
-            <h1 className="text-sm font-medium text-content truncate">{videoTitle}</h1>
+            <h1 className="text-sm font-medium text-content truncate">{displayTitle}</h1>
             <p className="text-xs text-faint">
               {source.name}
               {episodes.length > 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
-              {isLibraryPlayback && (
-                <span className="ml-1.5 inline-flex items-center rounded bg-success/15 px-1.5 py-px text-[10px] text-success align-middle" title="该集已入库，正在播放媒体库缓存文件">
+              {showLibraryBadge && (
+                <span className="ml-1.5 inline-flex items-center rounded bg-success/15 px-1.5 py-px text-[10px] text-success align-middle" title="正在播放媒体库里的本地文件">
                   媒体库缓存
                 </span>
               )}
             </p>
           </div>
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              className="btn-ghost btn-sm"
-              onClick={() => {
-                if (!currentUrl) return;
-                enqueueDownload({
-                  url: currentUrl,
-                  // 多集才带集数后缀；单集影片（含电影）文件名就是纯标题
-                  title: `${videoTitle}${episodes.length > 1 ? ` 第${currentIndex + 1}集` : ''}`,
-                  format: 'MP4',
-                });
-                // 「已加入下载队列」由 DownloadManager 在真正入队后提示：
-                // 这里先提示的话，用户随后取消保存位置会出现「已加入→已取消」的矛盾
-              }}
-            >
-              {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
-              <Icon name="download" className="w-4 h-4 sm:hidden" />
-              <span className="hidden sm:inline">下载本集</span>
-              <span className="sr-only sm:hidden">下载本集</span>
-            </button>
-            <button
-              className="btn-ghost btn-sm"
-              disabled={!currentUrl}
-              onClick={() => setLibraryOpen(true)}
-              title="把当前这一集下载到 Jellyfin 媒体库"
-            >
-              {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
-              <Icon name="archive" className="w-4 h-4 sm:hidden" />
-              <span className="hidden sm:inline">入库</span>
-              <span className="sr-only sm:hidden">入库</span>
-            </button>
-            <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
-              切换资源
-            </button>
+            {!isLibrarySource && (
+              <>
+                <button
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    if (!currentUrl) return;
+                    enqueueDownload({
+                      url: currentUrl,
+                      // 多集才带集数后缀；单集影片（含电影）文件名就是纯标题
+                      title: `${videoTitle}${episodes.length > 1 ? ` 第${currentIndex + 1}集` : ''}`,
+                      format: 'MP4',
+                    });
+                    // 「已加入下载队列」由 DownloadManager 在真正入队后提示：
+                    // 这里先提示的话，用户随后取消保存位置会出现「已加入→已取消」的矛盾
+                  }}
+                >
+                  {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
+                  <Icon name="download" className="w-4 h-4 sm:hidden" />
+                  <span className="hidden sm:inline">下载本集</span>
+                  <span className="sr-only sm:hidden">下载本集</span>
+                </button>
+                <button
+                  className="btn-ghost btn-sm"
+                  disabled={!currentUrl}
+                  onClick={() => setLibraryOpen(true)}
+                  title="把当前这一集下载到 Jellyfin 媒体库"
+                >
+                  {/* 手机上顶栏放不下完整按钮：只留图标，aria-label 保证可访问性 */}
+                  <Icon name="archive" className="w-4 h-4 sm:hidden" />
+                  <span className="hidden sm:inline">入库</span>
+                  <span className="sr-only sm:hidden">入库</span>
+                </button>
+                <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
+                  切换资源
+                </button>
+              </>
+            )}
+            {isLibrarySource && (
+              <span className="hidden sm:inline text-xs text-faint">本地文件直接播放</span>
+            )}
           </div>
         </div>
       </header>
@@ -440,7 +471,7 @@ function WatchContent() {
                 <PlayerShell
                   url={playbackUrl}
                   fallbackUrl={isLibraryPlayback ? currentUrl : undefined}
-                  title={videoTitle}
+                  title={displayTitle}
                   adFilter={store.adFilter}
                   autoplayNext={store.autoplayNext}
                   skipMark={skipMark}
@@ -453,13 +484,18 @@ function WatchContent() {
                   onRecordSegment={handleRecordSegment}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
                   nextUrl={
+                    !isLibrarySource &&
                     currentIndex + 1 < episodes.length &&
                     !playableByEpisode[String(currentIndex + 2)] &&
                     !isDirectMediaUrl(episodes[currentIndex + 1])
                       ? episodes[currentIndex + 1]
                       : undefined
                   }
-                  nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
+                  nextEpisodeKey={
+                    !isLibrarySource && currentIndex + 1 < episodes.length
+                      ? `${sourceKey}:${vodId}:${currentIndex + 1}`
+                      : undefined
+                  }
                   getRestorePosition={getRestorePosition}
                   onTimeUpdate={handleProgress}
                   onPause={handleProgress}
@@ -470,7 +506,8 @@ function WatchContent() {
                   onNextEpisode={() => goEpisode(currentIndex + 1)}
                   onQuality={(height) => {
                     // 播放实测是最权威的画质来源，回写后搜索列表里该「源 + 影片」直接显示
-                    if (!sourceKey || !vodId) return;
+                    // 库内播放本地文件，画质与点播源无关，不写回
+                    if (!sourceKey || !vodId || isLibrarySource) return;
                     useAppStore.getState().setQuality({
                       [qualityKey(sourceKey, vodId)]: { height, from: 'play', timestamp: Date.now() },
                     });
@@ -489,56 +526,65 @@ function WatchContent() {
               )}
             </div>
 
-            {/* 操作栏 */}
+            {/* 操作栏（库内播放：无源站上下文，隐藏换集/跳过标记/自动连播） */}
             <div className="flex flex-wrap items-center gap-2 mt-3">
-              {isLibraryPlayback && (
+              {showLibraryBadge && (
                 <span
                   className="inline-flex items-center gap-1 rounded-md bg-success/15 px-2 py-1 text-xs text-success"
-                  title="已入库的集视为缓存：播放时自动优先读取媒体库文件，不再走采集站"
+                  title="正在播放媒体库里的本地文件"
                 >
                   <Icon name="archive" className="w-3.5 h-3.5" />
                   正在播放媒体库缓存
                 </span>
               )}
-              <button
-                className="btn-ghost btn-sm"
-                disabled={currentIndex <= 0}
-                onClick={() => goEpisode(currentIndex - 1)}
-              >
-                上一集
-              </button>
-              <button
-                className="btn-ghost btn-sm"
-                disabled={episodes.length === 0 || currentIndex >= episodes.length - 1}
-                onClick={() => goEpisode(currentIndex + 1)}
-              >
-                下一集
-              </button>
-              <button
-                className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}
-                aria-expanded={skipPanelOpen}
-                aria-haspopup="dialog"
-                onClick={() => setSkipPanelOpen((v) => !v)}
-                title={
-                  markedCount > 0
-                    ? `本剧已标记 ${markedCount} 段${skipMark?.enabled === false ? '（本剧跳过已关闭）' : ''}`
-                    : '标记片头 / 中段 / 片尾，供本剧各集自动跳过'
-                }
-              >
-                跳过标记{markedCount > 0 ? ` (${markedCount})` : ''}
-                {markedCount > 0 && skipMark?.enabled === false && (
-                  <span className="ml-1 inline-block size-1.5 rounded-full bg-faint" aria-label="本剧跳过已关闭" />
-                )}
-              </button>
-              <label className="flex items-center gap-1.5 text-xs text-muted ml-auto cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="h-3.5 w-3.5 accent-[#2563eb]"
-                  checked={store.autoplayNext}
-                  onChange={(e) => store.updateSettings({ autoplayNext: e.target.checked })}
-                />
-                自动连播
-              </label>
+              {!isLibrarySource && (
+                <>
+                  <button
+                    className="btn-ghost btn-sm"
+                    disabled={currentIndex <= 0}
+                    onClick={() => goEpisode(currentIndex - 1)}
+                  >
+                    上一集
+                  </button>
+                  <button
+                    className="btn-ghost btn-sm"
+                    disabled={episodes.length === 0 || currentIndex >= episodes.length - 1}
+                    onClick={() => goEpisode(currentIndex + 1)}
+                  >
+                    下一集
+                  </button>
+                  <button
+                    className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}
+                    aria-expanded={skipPanelOpen}
+                    aria-haspopup="dialog"
+                    onClick={() => setSkipPanelOpen((v) => !v)}
+                    title={
+                      markedCount > 0
+                        ? `本剧已标记 ${markedCount} 段${skipMark?.enabled === false ? '（本剧跳过已关闭）' : ''}`
+                        : '标记片头 / 中段 / 片尾，供本剧各集自动跳过'
+                    }
+                  >
+                    跳过标记{markedCount > 0 ? ` (${markedCount})` : ''}
+                    {markedCount > 0 && skipMark?.enabled === false && (
+                      <span className="ml-1 inline-block size-1.5 rounded-full bg-faint" aria-label="本剧跳过已关闭" />
+                    )}
+                  </button>
+                  <label className="flex items-center gap-1.5 text-xs text-muted ml-auto cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-[#2563eb]"
+                      checked={store.autoplayNext}
+                      onChange={(e) => store.updateSettings({ autoplayNext: e.target.checked })}
+                    />
+                    自动连播
+                  </label>
+                </>
+              )}
+              {isLibrarySource && (
+                <Link href="/library" className="btn-ghost btn-sm">
+                  返回媒体库
+                </Link>
+              )}
             </div>
 
             <SkipMarkPanel
@@ -610,7 +656,7 @@ function WatchContent() {
         </div>
       </main>
 
-      {switchOpen && (
+      {switchOpen && !isLibrarySource && (
         <SwitchSourceModal
           currentTitle={videoTitle}
           currentSourceKey={sourceKey}
@@ -621,7 +667,7 @@ function WatchContent() {
       )}
 
       <LibraryDialog
-        open={libraryOpen}
+        open={libraryOpen && !isLibrarySource}
         onClose={() => setLibraryOpen(false)}
         defaultTitle={videoTitle}
         defaultYear={detailQuery.data?.videoInfo?.year}

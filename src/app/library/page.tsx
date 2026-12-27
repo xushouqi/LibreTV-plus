@@ -1,0 +1,423 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { useQuery } from '@tanstack/react-query';
+import { Header } from '@/components/header';
+import { SiteFooter } from '@/components/site-footer';
+import { Icon } from '@/components/icon';
+import { SmartImage } from '@/components/smart-image';
+import { Drawer } from '@/components/drawer';
+import { EmptyState, ErrorState, LoadingState } from '@/components/states';
+import { useToast } from '@/components/toast';
+import { useAuth } from '@/components/auth';
+import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
+import { useAppStore } from '@/lib/store';
+import { LIBRARY_KIND_LABEL, type LibraryBrowseItem } from '@/lib/library-client';
+import {
+  buildLibraryWatchUrl,
+  countLibraryBrowseByKind,
+  describeEpisodeNumbers,
+  formatEpisodeDuration,
+  formatLibrarySize,
+  isLibraryLocalPosterUrl,
+  normalizeLibraryBrowseResponse,
+  sortLibraryBrowseItems,
+  filterLibraryBrowseItems,
+  type LibraryBrowseFilterKind,
+  type LibraryBrowseSort,
+} from '@/lib/library-browse-client';
+import { cn } from '@/lib/utils';
+
+/**
+ * 独立媒体库页面（/library）：
+ * 展示媒体库里所有可播放内容 —— 入库任务产出的 + 手动整理进 movies/tv/variety 的 mp4。
+ * 数据来自 GET /api/library/browse（服务端合并任务记录与目录扫描）；点播/电影直接进 /watch 播放，
+ * 剧集/综艺先开抽屉选集号。
+ */
+export default function LibraryPage() {
+  const { verified } = useAuth();
+  const router = useRouter();
+  const { toast } = useToast();
+  const imageProxyMode = useAppStore((s) => s.imageProxyMode);
+  const customImageProxy = useAppStore((s) => s.customImageProxy);
+
+  const [kind, setKind] = useState<LibraryBrowseFilterKind>('all');
+  const [query, setQuery] = useState('');
+  const [sort, setSort] = useState<LibraryBrowseSort>('updated');
+  const [openItemId, setOpenItemId] = useState<string | null>(null);
+  /** 海报加载失败的条目 id 集合（回退占位） */
+  const [failedPoster, setFailedPoster] = useState<Set<string>>(new Set());
+
+  const statusQuery = useQuery({
+    queryKey: STATUS_QUERY_KEY,
+    queryFn: () => api.status(),
+    enabled: verified,
+  });
+  const libraryEnabled = Boolean((statusQuery.data as { libraryEnabled?: boolean } | undefined)?.libraryEnabled);
+
+  const browseQuery = useQuery({
+    queryKey: ['library-browse'],
+    queryFn: ({ signal }) => api.libraryBrowse(signal),
+    enabled: verified,
+    staleTime: 15_000,
+    select: normalizeLibraryBrowseResponse,
+  });
+  const items = useMemo(() => browseQuery.data?.items ?? [], [browseQuery.data]);
+
+  const counts = useMemo(() => countLibraryBrowseByKind(items), [items]);
+  const visible = useMemo(() => {
+    const filtered = filterLibraryBrowseItems(items, kind, query);
+    return sortLibraryBrowseItems(filtered, sort);
+  }, [items, kind, query, sort]);
+
+  const openItem = useMemo(() => items.find((it) => it.id === openItemId) ?? null, [items, openItemId]);
+
+  const playEpisode = (item: LibraryBrowseItem, episodeIndex: number) => {
+    const ep = item.episodes[episodeIndex];
+    if (!ep) return;
+    setOpenItemId(null);
+    router.push(
+      buildLibraryWatchUrl({
+        kind: item.kind,
+        title: item.title,
+        season: ep.season,
+        episode: ep.episode,
+        url: ep.url,
+        index: episodeIndex,
+      })
+    );
+  };
+
+  const onItemClick = (item: LibraryBrowseItem) => {
+    if (item.kind === 'movie') {
+      if (item.episodes.length === 0) {
+        toast('该影片没有可播放文件', 'error');
+        return;
+      }
+      playEpisode(item, 0);
+      return;
+    }
+    if (item.episodes.length === 0) {
+      toast('该条目没有可播放的剧集文件', 'error');
+      return;
+    }
+    setOpenItemId(item.id);
+  };
+
+  if (!verified) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <p className="text-faint text-sm">等待访问验证...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header />
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-6 space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-content">媒体库</h1>
+            <p className="text-xs text-faint mt-1">
+              已入库与手动整理的影片、剧集、综艺；点开即可直接播放，不需要联网找源。
+              {browseQuery.dataUpdatedAt > 0 && (
+                <span className="ml-2 text-faint/80">
+                  共 {items.length} 项 · {counts.movie} 部电影 · {counts.tv} 部剧集
+                  {counts.variety > 0 && ` · ${counts.variety} 部综艺`}
+                </span>
+              )}
+            </p>
+          </div>
+          <button
+            className="btn-ghost btn-sm"
+            onClick={() => browseQuery.refetch()}
+            disabled={browseQuery.isFetching}
+            title="重新扫描媒体库目录"
+          >
+            <Icon name="refresh" className={cn('w-4 h-4', browseQuery.isFetching && 'animate-spin')} />
+            刷新
+          </button>
+        </div>
+
+        {/* 筛选：类型 + 关键词 + 排序 */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-lg bg-surface-raised p-1" role="tablist" aria-label="按类型筛选">
+            {(
+              [
+                ['all', '全部'],
+                ['movie', LIBRARY_KIND_LABEL.movie],
+                ['tv', LIBRARY_KIND_LABEL.tv],
+                ['variety', LIBRARY_KIND_LABEL.variety],
+              ] as Array<[LibraryBrowseFilterKind, string]>
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                role="tab"
+                aria-selected={kind === value}
+                className={cn(
+                  'px-3 py-1.5 rounded-md text-sm transition-colors',
+                  kind === value ? 'bg-surface text-content shadow-sm' : 'text-muted hover:text-content'
+                )}
+                onClick={() => setKind(value)}
+              >
+                {label}
+                <span className="ml-1 text-[11px] text-faint">{counts[value]}</span>
+              </button>
+            ))}
+          </div>
+          <div className="relative flex-1 min-w-[180px] max-w-sm">
+            <Icon name="search" className="w-4 h-4 text-faint absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              className="input w-full h-9 pl-8"
+              placeholder="搜索片名 / 演员 / 类型..."
+              aria-label="搜索媒体库"
+              value={query}
+              maxLength={100}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <div className="ml-auto flex items-center gap-1.5">
+            <span className="text-xs text-faint">排序</span>
+            <select
+              className="input h-9 text-sm"
+              aria-label="排序方式"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as LibraryBrowseSort)}
+            >
+              <option value="updated">最近更新</option>
+              <option value="title">按名称</option>
+            </select>
+          </div>
+        </div>
+
+        {/* 未启用媒体库 */}
+        {!statusQuery.isLoading && !libraryEnabled ? (
+          <EmptyState
+            icon="archive"
+            title="服务器未启用媒体库入库"
+            description="需要在服务端配置 LIBRARY_ROOT 指向媒体库目录后，才能使用入库与媒体库浏览。"
+          />
+        ) : browseQuery.isLoading ? (
+          <LoadingState label="正在读取媒体库..." />
+        ) : browseQuery.isError ? (
+          <ErrorState
+            message={
+              browseQuery.error instanceof Error ? browseQuery.error.message : '读取媒体库失败，请稍后重试'
+            }
+            onRetry={() => {
+              void browseQuery.refetch();
+            }}
+          />
+        ) : items.length === 0 ? (
+          <EmptyState
+            icon="archive"
+            title="媒体库还是空的"
+            description="可以先去搜索页把想看的影片「入库」，或把已有的 mp4 放进媒体库的 movies / tv / variety 目录。"
+            action={
+              <button className="btn-primary btn-sm" onClick={() => router.push('/')}>
+                去搜索影片
+              </button>
+            }
+          />
+        ) : visible.length === 0 ? (
+          <EmptyState icon="search" title="没有匹配的媒体库条目" description="换个关键词或切换类型试试。" variant="boxed" />
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
+            {visible.map((item) => (
+              <LibraryCard
+                key={item.id}
+                item={item}
+                posterFailed={failedPoster.has(item.id)}
+                onPosterFail={() => setFailedPoster((prev) => new Set(prev).add(item.id))}
+                onClick={() => onItemClick(item)}
+                imageProxyMode={imageProxyMode}
+                customImageProxy={customImageProxy}
+              />
+            ))}
+          </div>
+        )}
+      </main>
+
+      <Drawer
+        open={Boolean(openItem)}
+        onClose={() => setOpenItemId(null)}
+        title={openItem ? `${openItem.title}${openItem.year ? ` (${openItem.year})` : ''}` : ''}
+        width="max-w-xl"
+        mobileFull
+      >
+        {openItem && (
+          <div className="space-y-4">
+            <LibraryDetailHead
+              item={openItem}
+              posterFailed={failedPoster.has(openItem.id)}
+              onPosterFail={() => setFailedPoster((prev) => new Set(prev).add(openItem.id))}
+              imageProxyMode={imageProxyMode}
+              customImageProxy={customImageProxy}
+            />
+            <div>
+              <h3 className="text-sm font-semibold text-content mb-2">
+                选集（共 {openItem.episodes.length} 集）
+              </h3>
+              <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 max-h-[45vh] overflow-y-auto scrollbar-thin pr-1">
+                {openItem.episodes.map((ep, i) => (
+                  <button
+                    key={`${ep.season}-${ep.episode}`}
+                    className="btn btn-sm !px-1 btn-ghost"
+                    title={
+                      ep.title
+                        ? `第 ${ep.episode} 集 · ${ep.title}${ep.durationSeconds ? ` · ${formatEpisodeDuration(ep.durationSeconds)}` : ''}`
+                        : `第 ${ep.episode} 集`
+                    }
+                    onClick={() => playEpisode(openItem, i)}
+                  >
+                    {ep.episode}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </Drawer>
+      <SiteFooter />
+    </div>
+  );
+}
+
+function LibraryCard({
+  item,
+  posterFailed,
+  onPosterFail,
+  onClick,
+  imageProxyMode,
+  customImageProxy,
+}: {
+  item: LibraryBrowseItem;
+  posterFailed: boolean;
+  onPosterFail: () => void;
+  onClick: () => void;
+  imageProxyMode: 'direct' | 'proxy' | 'custom';
+  customImageProxy: string;
+}) {
+  const sizeLabel = formatLibrarySize(item.size);
+  const episodeSummary =
+    item.kind === 'movie'
+      ? item.year
+      : `全 ${item.episodes.length} 集${item.episodes.length > 0 ? ` · ${describeEpisodeNumbers(item.episodes.map((e) => e.episode))}` : ''}`;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="group text-left rounded-lg overflow-hidden bg-surface-raised border border-line hover:border-accent/60 transition-colors"
+      title={item.title}
+    >
+      <div className="relative aspect-[2/3] bg-chip overflow-hidden">
+        {item.posterUrl && !posterFailed ? (
+          isLibraryLocalPosterUrl(item.posterUrl) ? (
+            // 本地媒体库封面走鉴权路由，不能被图片代理包一层
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={item.posterUrl}
+              alt={item.title}
+              loading="lazy"
+              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
+              onError={onPosterFail}
+            />
+          ) : (
+            <SmartImage
+              url={item.posterUrl}
+              mode={imageProxyMode}
+              customProxy={customImageProxy}
+              alt={item.title}
+              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
+              onExhausted={onPosterFail}
+            />
+          )
+        ) : (
+          <PosterPlaceholder item={item} />
+        )}
+        <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
+          {LIBRARY_KIND_LABEL[item.kind]}
+        </span>
+        {item.kind !== 'movie' && (
+          <span className="absolute right-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
+            {item.episodes.length} 集
+          </span>
+        )}
+      </div>
+      <div className="p-2 space-y-0.5">
+        <p className="text-sm text-content font-medium truncate">{item.title}</p>
+        <p className="text-[11px] text-faint truncate">{episodeSummary}</p>
+        {sizeLabel && <p className="text-[11px] text-faint truncate">{sizeLabel}</p>}
+      </div>
+    </button>
+  );
+}
+
+function PosterPlaceholder({ item }: { item: LibraryBrowseItem }) {
+  return (
+    <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-2 text-center">
+      <Icon name={item.kind === 'movie' ? 'film' : 'archive'} className="w-8 h-8 text-faint" />
+      <span className="text-[11px] text-faint line-clamp-2">{item.title}</span>
+    </div>
+  );
+}
+
+function LibraryDetailHead({
+  item,
+  posterFailed,
+  onPosterFail,
+  imageProxyMode,
+  customImageProxy,
+}: {
+  item: LibraryBrowseItem;
+  posterFailed: boolean;
+  onPosterFail: () => void;
+  imageProxyMode: 'direct' | 'proxy' | 'custom';
+  customImageProxy: string;
+}) {
+  const sizeLabel = formatLibrarySize(item.size);
+  return (
+    <div className="flex gap-3">
+      <div className="w-20 sm:w-24 aspect-[2/3] rounded-lg overflow-hidden bg-chip shrink-0">
+        {item.posterUrl && !posterFailed ? (
+          isLibraryLocalPosterUrl(item.posterUrl) ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={item.posterUrl}
+              alt={item.title}
+              className="w-full h-full object-cover"
+              onError={onPosterFail}
+            />
+          ) : (
+            <SmartImage
+              url={item.posterUrl}
+              mode={imageProxyMode}
+              customProxy={customImageProxy}
+              alt={item.title}
+              className="w-full h-full object-cover"
+              onExhausted={onPosterFail}
+            />
+          )
+        ) : (
+          <PosterPlaceholder item={item} />
+        )}
+      </div>
+      <div className="min-w-0 flex-1 space-y-1 text-xs text-muted">
+        <p className="text-sm text-content font-medium">{item.title}</p>
+        <p className="text-faint">
+          {LIBRARY_KIND_LABEL[item.kind]}
+          {item.year ? ` · ${item.year}` : ''}
+          {item.area ? ` · ${item.area}` : ''}
+          {sizeLabel ? ` · ${sizeLabel}` : ''}
+        </p>
+        {item.genres.length > 0 && <p>类型：{item.genres.join(' / ')}</p>}
+        {item.director && <p>导演：{item.director}</p>}
+        {item.actors.length > 0 && <p className="line-clamp-2">演员：{item.actors.join(' / ')}</p>}
+        {item.folder && <p className="text-faint truncate" title={item.folder}>目录：{item.folder}</p>}
+        {item.desc && <p className="text-muted leading-relaxed line-clamp-4 pt-1">{item.desc}</p>}
+      </div>
+    </div>
+  );
+}

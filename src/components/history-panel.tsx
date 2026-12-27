@@ -17,6 +17,7 @@ import {
   type HistoryEntry,
 } from '@/lib/db';
 import { buildWatchUrl, cn, formatRelativeTime, formatTime } from '@/lib/utils';
+import { LIBRARY_PLAYBACK_SOURCE_KEY } from '@/lib/library-browse-client';
 import { useToast } from './toast';
 import { resolveSource, useAppStore } from '@/lib/store';
 
@@ -149,14 +150,25 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
     item.playbackPosition > 10 && item.duration > 0 && item.playbackPosition < item.duration * 0.95;
   const percent = hasPercent ? Math.round((item.playbackPosition / item.duration) * 100) : 0;
 
-  const href = buildWatchUrl({
-    sourceKey: item.sourceKey,
-    vodId: item.vodId,
-    index: item.episodeIndex,
-    title: item.title,
-    sourceUrl: source?.url,
-    detail: source?.detail,
-  });
+  // 媒体库内播放的历史：sourceKey=library，vodId 就是文件地址 —— 重进时要补 url/占位源，否则 watch 认不出媒体库源
+  const isLibraryEntry = item.sourceKey === LIBRARY_PLAYBACK_SOURCE_KEY;
+  const href = isLibraryEntry
+    ? buildWatchUrl({
+        sourceKey: LIBRARY_PLAYBACK_SOURCE_KEY,
+        vodId: item.vodId,
+        index: item.episodeIndex,
+        title: item.title,
+        episodeUrl: /^\/api\/library\/file\?/.test(item.vodId) ? item.vodId : undefined,
+        sourceUrl: 'https://library.local',
+      })
+    : buildWatchUrl({
+        sourceKey: item.sourceKey,
+        vodId: item.vodId,
+        index: item.episodeIndex,
+        title: item.title,
+        sourceUrl: source?.url,
+        detail: source?.detail,
+      });
 
   const remove = () => {
     void removeHistory(item.sourceKey, item.vodId).then(() => {
@@ -213,6 +225,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-medium text-content truncate">{item.title}</div>
             <div className="text-xs text-faint mt-0.5 flex items-center gap-1.5 flex-wrap">
+              {isLibraryEntry && <span>媒体库</span>}
               {item.totalEpisodes > 0 && <span>第 {item.episodeIndex + 1}/{item.totalEpisodes} 集</span>}
               {hasPercent && <span>· {formatTime(item.playbackPosition)}</span>}
               <span>· {formatRelativeTime(item.timestamp)}</span>

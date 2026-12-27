@@ -25,6 +25,14 @@ export function libraryFileUrl(outputPath: string): string {
   return `${LIBRARY_FILE_ROUTE}?path=${encodeURIComponent(outputPath)}`;
 }
 
+/** 媒体库封面读取路由（登录鉴权；本地 poster/folder 图片） */
+export const LIBRARY_POSTER_ROUTE = '/api/library/poster';
+
+/** 把媒体库内封面文件的相对路径转成图片地址 */
+export function libraryPosterUrl(relPath: string): string {
+  return `${LIBRARY_POSTER_ROUTE}?path=${encodeURIComponent(relPath)}`;
+}
+
 /** 是否为媒体库本地文件地址 */
 export function isLibraryFileUrl(url: string): boolean {
   return typeof url === 'string' && url.startsWith(`${LIBRARY_FILE_ROUTE}?`);

@@ -26,7 +26,8 @@ export type IconName =
   | 'gear'
   | 'home'
   | 'menu'
-  | 'archive';
+  | 'archive'
+  | 'film';
 
 const PATHS: Record<IconName, ReactNode> = {
   close: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />,
@@ -153,6 +154,23 @@ const PATHS: Record<IconName, ReactNode> = {
       strokeWidth={2}
       d="M20.25 7.5 12 3.75 3.75 7.5v9L12 20.25l8.25-4.5v-9ZM3.75 7.5 12 11.25 20.25 7.5M12 11.25v9"
     />
+  ),
+  /** 媒体库浏览入口（胶片） */
+  film: (
+    <>
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+        d="M3.375 19.5h17.25m-17.25 0a1.125 1.125 0 0 1-1.125-1.125v-1.5c0-.621.504-1.125 1.125-1.125m0 3.75h1.5m-1.5 0v-4.5m0 0c-.621 0-1.125-.504-1.125-1.125V4.875c0-.621.504-1.125 1.125-1.125h15.75c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125m0 3.75h-1.5m1.5 0a1.125 1.125 0 0 0 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125m0 3.75v-4.5m0 0h-1.5m-12 0h1.5m9 0h1.5m-9 0v-4.5m0 0h1.5m9 0h-1.5m-9 0v4.5m9-4.5v4.5m-9 0h-1.5m9 0h1.5"
+      />
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+        d="M8.25 12h7.5"
+      />
+    </>
   ),
 };
 

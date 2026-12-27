@@ -267,6 +267,10 @@ export const api = {
 
   libraryTasks: () => request<{ tasks: import('./library-client').LibraryTask[] }>('/api/library/tasks'),
 
+  /** 媒体库浏览：合并任务记录与目录扫描的影片/剧集/综艺列表（GET /api/library/browse） */
+  libraryBrowse: (signal?: AbortSignal) =>
+    request<import('./library-client').LibraryBrowseResponse>('/api/library/browse', { signal }),
+
   libraryCreateTask: (payload: import('./library-client').LibraryTaskRequest) =>
     request<{ task: import('./library-client').LibraryTask }>('/api/library/tasks', {
       method: 'POST',

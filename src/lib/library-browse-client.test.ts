@@ -1,0 +1,225 @@
+import { describe, expect, it } from 'vitest';
+import {
+  LIBRARY_PLAYBACK_SOURCE_KEY,
+  buildLibraryWatchUrl,
+  countLibraryBrowseByKind,
+  describeEpisodeNumbers,
+  filterLibraryBrowseItems,
+  formatEpisodeDuration,
+  formatLibrarySize,
+  isLibraryLocalPosterUrl,
+  libraryPlaybackTitle,
+  normalizeLibraryBrowseResponse,
+  sortLibraryBrowseItems,
+  type LibraryBrowseFilterKind,
+} from './library-browse-client';
+import { LIBRARY_POSTER_ROUTE } from './library-match';
+import type { LibraryBrowseItem } from './library-client';
+
+function item(partial: Partial<LibraryBrowseItem> & Pick<LibraryBrowseItem, 'id' | 'kind' | 'title'>): LibraryBrowseItem {
+  return {
+    actors: [],
+    genres: [],
+    size: 0,
+    episodes: [],
+    ...partial,
+  };
+}
+
+const MOVIE = item({
+  id: 'movie:movies/盗梦空间 (2010)/盗梦空间 (2010).mp4',
+  kind: 'movie',
+  title: '盗梦空间',
+  year: '2010',
+  genres: ['科幻', '动作'],
+  actors: ['莱昂纳多'],
+  desc: '梦境窃贼',
+  updatedAt: 2000,
+  episodes: [
+    {
+      episode: 1,
+      season: 0,
+      url: '/api/library/file?path=' + encodeURIComponent('movies/盗梦空间 (2010)/盗梦空间 (2010).mp4'),
+      outputPath: 'movies/盗梦空间 (2010)/盗梦空间 (2010).mp4',
+      size: 100,
+    },
+  ],
+});
+
+const TV = item({
+  id: 'tv:两京十五日 (2026)',
+  kind: 'tv',
+  title: '两京十五日',
+  year: '2026',
+  showName: '两京十五日 (2026)',
+  updatedAt: 5000,
+  actors: ['张三'],
+  episodes: [1, 2, 3, 5].map((ep) => ({
+    episode: ep,
+    season: 1,
+    url: '/api/library/file?path=' + encodeURIComponent(`tv/两京十五日 (2026)/Season 01/两京十五日 (2026) - S01E0${ep}.mp4`),
+    outputPath: `tv/两京十五日 (2026)/Season 01/两京十五日 (2026) - S01E0${ep}.mp4`,
+    size: 10,
+    title: ep === 1 ? '第一回' : undefined,
+  })),
+});
+
+const VARIETY = item({
+  id: 'variety:某综艺 (2026)',
+  kind: 'variety',
+  title: '某综艺',
+  year: '2026',
+  updatedAt: 3000,
+  episodes: [
+    { episode: 1, season: 1, url: '/api/library/file?path=v', outputPath: 'variety/a.mp4', size: 1 },
+  ],
+});
+
+describe('filterLibraryBrowseItems', () => {
+  const items = [MOVIE, TV, VARIETY];
+
+  it('按类型筛选（all 返回全部）', () => {
+    expect(filterLibraryBrowseItems(items, 'all', '').map((i) => i.id)).toEqual([MOVIE.id, TV.id, VARIETY.id]);
+    expect(filterLibraryBrowseItems(items, 'movie', '').map((i) => i.id)).toEqual([MOVIE.id]);
+    expect(filterLibraryBrowseItems(items, 'tv', '').map((i) => i.id)).toEqual([TV.id]);
+    expect(filterLibraryBrowseItems(items, 'variety', '').map((i) => i.id)).toEqual([VARIETY.id]);
+  });
+
+  it('按关键词匹配标题、年份、演员、类型、简介（忽略大小写与空白）', () => {
+    expect(filterLibraryBrowseItems(items, 'all', ' 盗梦 ').map((i) => i.id)).toEqual([MOVIE.id]);
+    expect(filterLibraryBrowseItems(items, 'all', '张三').map((i) => i.id)).toEqual([TV.id]);
+    expect(filterLibraryBrowseItems(items, 'all', '科幻').map((i) => i.id)).toEqual([MOVIE.id]);
+    expect(filterLibraryBrowseItems(items, 'all', '梦境').map((i) => i.id)).toEqual([MOVIE.id]);
+    expect(filterLibraryBrowseItems(items, 'all', '2026').map((i) => i.id)).toEqual([TV.id, VARIETY.id]);
+    expect(filterLibraryBrowseItems(items, 'all', '不存在')).toEqual([]);
+  });
+
+  it('空列表与 null 容错', () => {
+    expect(filterLibraryBrowseItems([], 'all', 'x')).toEqual([]);
+    expect(filterLibraryBrowseItems(null as unknown as LibraryBrowseItem[], 'all', 'x')).toEqual([]);
+  });
+});
+
+describe('countLibraryBrowseByKind', () => {
+  it('统计各类型数量', () => {
+    const counts = countLibraryBrowseByKind([MOVIE, TV, VARIETY, item({ id: 'x', kind: 'movie', title: 'x' })]);
+    expect(counts).toEqual<Record<LibraryBrowseFilterKind, number>>({ all: 4, movie: 2, tv: 1, variety: 1 });
+  });
+});
+
+describe('describeEpisodeNumbers', () => {
+  it('连续段合并，去重并升序', () => {
+    expect(describeEpisodeNumbers([1, 2, 3, 5, 6, 9])).toBe('1-3, 5-6, 9');
+    expect(describeEpisodeNumbers([3, 1, 2, 2])).toBe('1-3');
+    expect(describeEpisodeNumbers([2])).toBe('2');
+    expect(describeEpisodeNumbers([])).toBe('');
+    expect(describeEpisodeNumbers([0, -1, Number.NaN])).toBe('');
+  });
+});
+
+describe('formatEpisodeDuration / formatLibrarySize', () => {
+  it('时长格式', () => {
+    expect(formatEpisodeDuration(45)).toBe('45秒');
+    expect(formatEpisodeDuration(125)).toBe('2分钟');
+    expect(formatEpisodeDuration(3600)).toBe('1小时');
+    expect(formatEpisodeDuration(4980)).toBe('1小时23分');
+    expect(formatEpisodeDuration(undefined)).toBeUndefined();
+    expect(formatEpisodeDuration(0)).toBeUndefined();
+  });
+
+  it('文件大小格式', () => {
+    expect(formatLibrarySize(512)).toBe('512 B');
+    expect(formatLibrarySize(1536)).toBe('1.5 KB');
+    expect(formatLibrarySize(1024 * 1024 * 2.5)).toBe('2.5 MB');
+    expect(formatLibrarySize(1024 * 1024 * 1024 * 1.2)).toBe('1.2 GB');
+    expect(formatLibrarySize(1024 * 1024 * 1024 * 6.3)).toBe('6.3 GB');
+    expect(formatLibrarySize(undefined)).toBeUndefined();
+    expect(formatLibrarySize(0)).toBeUndefined();
+  });
+});
+
+describe('sortLibraryBrowseItems', () => {
+  it('最近更新倒序 / 按名称', () => {
+    expect(sortLibraryBrowseItems([MOVIE, TV, VARIETY], 'updated').map((i) => i.id)).toEqual([
+      TV.id,
+      VARIETY.id,
+      MOVIE.id,
+    ]);
+    // 名称排序按拼音（盗 dào 在 两 liǎng 之前）
+    expect(sortLibraryBrowseItems([TV, MOVIE], 'title').map((i) => i.title)).toEqual(['盗梦空间', '两京十五日']);
+  });
+});
+
+describe('buildLibraryWatchUrl', () => {
+  it('电影：source=library，url 带文件地址，不带 ep', () => {
+    const url = buildLibraryWatchUrl({
+      kind: 'movie',
+      title: '盗梦空间',
+      episode: 1,
+      url: MOVIE.episodes[0].url,
+      index: 0,
+    });
+    const sp = new URL(url, 'http://localhost').searchParams;
+    expect(url.startsWith('/watch?')).toBe(true);
+    expect(sp.get('source')).toBe(LIBRARY_PLAYBACK_SOURCE_KEY);
+    expect(sp.get('url')).toBe(MOVIE.episodes[0].url);
+    expect(sp.get('id')).toBe(MOVIE.episodes[0].url);
+    expect(sp.get('title')).toBe('盗梦空间');
+    expect(sp.get('index')).toBe('0');
+    expect(sp.get('ep')).toBeNull();
+    expect(sp.get('sourceUrl')).toBe('https://library.local');
+  });
+
+  it('剧集：带 ep 集号；中文与特殊字符正确编码', () => {
+    const rel = 'tv/两京十五日 (2026)/Season 01/两京十五日 (2026) - S01E02.mp4';
+    const fileUrl = '/api/library/file?path=' + encodeURIComponent(rel);
+    const url = buildLibraryWatchUrl({
+      kind: 'tv',
+      title: '两京十五日',
+      season: 1,
+      episode: 2,
+      url: fileUrl,
+      index: 1,
+    });
+    // 手动编码的 url 作为参数值会被 URLSearchParams 再编码一次，解析回来应与原值一致
+    const parsed = new URL(url, 'http://localhost');
+    expect(parsed.searchParams.get('url')).toBe(fileUrl);
+    expect(parsed.searchParams.get('ep')).toBe('2');
+    expect(parsed.searchParams.get('index')).toBe('1');
+    expect(parsed.searchParams.get('title')).toBe('两京十五日');
+    // 双编码后能还原出原相对路径
+    expect(decodeURIComponent(parsed.searchParams.get('url')!)).toContain(rel);
+  });
+});
+
+describe('libraryPlaybackTitle', () => {
+  it('剧集多集拼第 N 集，电影/第 1 集不拼', () => {
+    expect(libraryPlaybackTitle('两京十五日', 'tv', 3)).toBe('两京十五日 第3集');
+    expect(libraryPlaybackTitle('两京十五日', 'tv', 1)).toBe('两京十五日');
+    expect(libraryPlaybackTitle('盗梦空间', 'movie', 1)).toBe('盗梦空间');
+    expect(libraryPlaybackTitle('盗梦空间', undefined, 2)).toBe('盗梦空间');
+  });
+});
+
+describe('isLibraryLocalPosterUrl', () => {
+  it('只把本地封面路由识别为本地（外链封面走代理）', () => {
+    expect(isLibraryLocalPosterUrl(`${LIBRARY_POSTER_ROUTE}?path=tv%2Fa%2Fposter.jpg`)).toBe(true);
+    expect(isLibraryLocalPosterUrl('https://img.example.com/a.jpg')).toBe(false);
+    expect(isLibraryLocalPosterUrl(undefined)).toBe(false);
+  });
+});
+
+describe('normalizeLibraryBrowseResponse', () => {
+  it('缺失字段补默认值', () => {
+    const r = normalizeLibraryBrowseResponse({
+      enabled: true,
+      items: [{ id: 'a', kind: 'tv', title: 'x' }],
+      scannedAt: 123,
+    });
+    expect(r.enabled).toBe(true);
+    expect(r.scannedAt).toBe(123);
+    expect(r.items[0]).toMatchObject({ actors: [], genres: [], episodes: [], size: 0 });
+
+    expect(normalizeLibraryBrowseResponse(null)).toEqual({ enabled: false, items: [], scannedAt: 0 });
+  });
+});

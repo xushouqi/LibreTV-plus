@@ -1,0 +1,191 @@
+/**
+ * 媒体库浏览页（/library）的纯逻辑（前后端共用，不依赖 node 模块，便于单测）：
+ *   - 条目筛选（类型 / 关键词）；
+ *   - 集号展示（集号区间摘要、按季分组）；
+ *   - 构造库内播放的 /watch 地址。
+ *
+ * 类型定义与 protocol 放在 library-client.ts（客户端共享），这里只做纯函数。
+ */
+
+import type {
+  LibraryBrowseItem,
+  LibraryBrowseResponse,
+  LibraryKind,
+} from './library-client';
+
+export type LibraryBrowseFilterKind = 'all' | LibraryKind;
+
+/** 媒体库播放在 /watch 里使用的伪源 key */
+export const LIBRARY_PLAYBACK_SOURCE_KEY = 'library';
+
+/** 库内播放的占位源地址（只用于让 /watch 的 resolveSource 认出「媒体库」而不报源不存在） */
+export const LIBRARY_PLAYBACK_PLACEHOLDER_URL = 'https://library.local';
+
+/** 条目可被搜索的文本（标题 + 年份 + 演员 + 简介） */
+function searchTextOf(item: LibraryBrowseItem): string {
+  return [item.title, item.year, item.folder, item.genres.join(' '), item.actors.join(' '), item.desc]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+/** 按类型与关键词筛选媒体库条目 */
+export function filterLibraryBrowseItems(
+  items: LibraryBrowseItem[],
+  kind: LibraryBrowseFilterKind,
+  query: string
+): LibraryBrowseItem[] {
+  const q = query.trim().toLowerCase();
+  return (items || []).filter((item) => {
+    if (kind !== 'all' && item.kind !== kind) return false;
+    if (!q) return true;
+    return searchTextOf(item).includes(q);
+  });
+}
+
+/** 统计各类型条目数（筛选标签上的数字） */
+export function countLibraryBrowseByKind(items: LibraryBrowseItem[]): Record<LibraryBrowseFilterKind, number> {
+  const counts: Record<LibraryBrowseFilterKind, number> = { all: 0, movie: 0, tv: 0, variety: 0 };
+  for (const item of items || []) {
+    counts.all++;
+    if (item.kind === 'movie' || item.kind === 'tv' || item.kind === 'variety') counts[item.kind]++;
+  }
+  return counts;
+}
+
+/**
+ * 集号区间摘要：连续段合并（如 [1,2,3,5,6,9] → 「1-3, 5-6, 9」）。
+ * 只用于列表卡片上的一行摘要，太长时调用方自行截断。
+ */
+export function describeEpisodeNumbers(numbers: number[]): string {
+  const sorted = Array.from(new Set((numbers || []).filter((n) => Number.isFinite(n) && n > 0))).sort(
+    (a, b) => a - b
+  );
+  if (sorted.length === 0) return '';
+  const parts: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i <= sorted.length; i++) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+      continue;
+    }
+    parts.push(start === prev ? String(start) : `${start}-${prev}`);
+    start = cur;
+    prev = cur;
+  }
+  return parts.join(', ');
+}
+
+/** 集号按钮标签：有单集标题只显示集号（详情/悬停展示标题） */
+export function episodeButtonLabel(episode: { episode: number; title?: string }): string {
+  return String(episode.episode);
+}
+
+/** 将秒数格式化为「1小时23分」/「23分」/「45秒」；未知返回 undefined */
+export function formatEpisodeDuration(seconds: number | undefined): string | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return undefined;
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h}小时${m}分` : `${h}小时`;
+  if (m > 0) return `${m}分钟`;
+  return `${total}秒`;
+}
+
+/** 字节数格式化（1.2 GB / 345 MB / 12 KB） */
+export function formatLibrarySize(bytes: number | undefined): string | undefined {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return undefined;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const fixed = v >= 100 || i === 0 ? Math.round(v).toString() : v.toFixed(1);
+  return `${fixed} ${units[i]}`;
+}
+
+/** 排序选项 */
+export type LibraryBrowseSort = 'updated' | 'title';
+
+export function sortLibraryBrowseItems(items: LibraryBrowseItem[], sort: LibraryBrowseSort): LibraryBrowseItem[] {
+  const list = [...(items || [])];
+  if (sort === 'title') {
+    list.sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN'));
+  } else {
+    list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || a.title.localeCompare(b.title, 'zh-Hans-CN'));
+  }
+  return list;
+}
+
+/** 浏览器端判断海报地址是否为本地媒体库封面路由（需原生 img，不走图片代理） */
+export function isLibraryLocalPosterUrl(url: string | undefined): boolean {
+  return typeof url === 'string' && url.startsWith('/api/library/poster?');
+}
+
+export interface LibraryWatchParams {
+  kind: LibraryKind;
+  /** 展示标题（不带年份） */
+  title: string;
+  /** 季号（电影为 0） */
+  season?: number;
+  /** 当前集号（1 起） */
+  episode: number;
+  /** 当前集可播放地址（/api/library/file?path=...） */
+  url: string;
+  /** 第几集切换用（前端集号下标，0 起，可选） */
+  index?: number;
+}
+
+/**
+ * 构造「媒体库内播放」的 /watch 地址：
+ * /watch?source=library&id=<url>&index=<i>&title=<标题>&url=<文件地址>&sourceUrl=...
+ * - 用 source=library 触发 watch 的媒体库播放特判（不查详情、不查缓存替换、不显示下载/入库/换源）；
+ * - id 传当前文件地址的哈希（无实际上游 ID），用 url 参数携带真实文件地址；
+ * - 标题与集号由 watch 以「《标题》 第N集」展示（多集时）。
+ */
+export function buildLibraryWatchUrl(params: LibraryWatchParams): string {
+  const sp = new URLSearchParams();
+  sp.set('source', LIBRARY_PLAYBACK_SOURCE_KEY);
+  sp.set('id', params.url);
+  if (typeof params.index === 'number') sp.set('index', String(params.index));
+  sp.set('title', params.title);
+  sp.set('url', params.url);
+  sp.set('sourceUrl', LIBRARY_PLAYBACK_PLACEHOLDER_URL);
+  sp.set('detail', LIBRARY_PLAYBACK_PLACEHOLDER_URL);
+  if (params.kind !== 'movie') {
+    // 集号：多集条目里用于展示「第 N 集」；watch 里 library 模式用它做当前集标题
+    sp.set('ep', String(params.episode));
+  }
+  return `/watch?${sp.toString()}`;
+}
+
+/** 库内播放页展示标题：剧集/综艺多集时拼「第N集」 */
+export function libraryPlaybackTitle(
+  title: string,
+  kind: LibraryKind | undefined,
+  episode: number | undefined
+): string {
+  if (!kind || kind === 'movie' || !episode || episode <= 1) return title;
+  return `${title} 第${episode}集`;
+}
+
+/** 解析服务端 browse 响应（容错缺省字段） */
+export function normalizeLibraryBrowseResponse(raw: unknown): LibraryBrowseResponse {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<LibraryBrowseResponse>;
+  const items = Array.isArray(r.items) ? r.items : [];
+  return {
+    enabled: Boolean(r.enabled),
+    items: items.map((it) => ({
+      ...it,
+      actors: Array.isArray(it.actors) ? it.actors : [],
+      genres: Array.isArray(it.genres) ? it.genres : [],
+      episodes: Array.isArray(it.episodes) ? it.episodes : [],
+      size: typeof it.size === 'number' ? it.size : 0,
+    })),
+    scannedAt: typeof r.scannedAt === 'number' ? r.scannedAt : 0,
+  };
+}

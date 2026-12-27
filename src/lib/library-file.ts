@@ -46,9 +46,34 @@ export function parseByteRange(header: string | null | undefined, size: number):
 /** 媒体库三个媒体目录（与 Jellyfin 三个媒体库一致） */
 const LIBRARY_MEDIA_ROOTS = new Set(['movies', 'tv', 'variety']);
 
+/** 统一整理请求里的相对路径（trim、解码、反斜杠转正斜杠、去前导斜杠）；非法返回 null */
+export function normalizeLibraryRelPath(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let p = raw.trim();
+  try {
+    // 兼容未解码/已解码两种传参
+    p = decodeURIComponent(p);
+  } catch {
+    /* 保持原样 */
+  }
+  p = p.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!p || p.includes('\0')) return null;
+  return p;
+}
+
+/** 公共段校验：非空、非 . / ..、非隐藏段（以 . 开头） */
+function isValidSegments(segments: string[]): boolean {
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.')) return false;
+  }
+  return true;
+}
+
 /**
  * 路径白名单：只允许读取 LIBRARY_ROOT 下 movies/tv/variety 目录里的 .mp4 文件。
  * - 拒绝空段、`.`、`..`、隐藏段（以 `.` 开头，例如 .libretv-tmp）与其它非视频文件（NFO/海报）；
+ * - movies 允许直接放在 movies 根目录的散文件（`movies/影片.mp4`）与任意子目录里的 mp4（合集目录）；
+ * - tv/variety 仍要求至少是 `tv/<剧名>/<文件>.mp4`（tv 根目录散文件不算剧集）；
  * - 具体越界仍由 resolveInsideRoot 再兜一层。
  * 这样既覆盖入库任务产物（文件名由命名规范生成，必然满足），也覆盖用户手动放进媒体库的 mp4。
  */
@@ -57,11 +82,52 @@ export function isLibraryMediaPath(relPath: string): boolean {
   if (relPath.includes('\0') || relPath.includes('\\')) return false;
   if (relPath.startsWith('/')) return false;
   const segments = relPath.split('/');
-  if (segments.length < 3) return false;
   if (!LIBRARY_MEDIA_ROOTS.has(segments[0])) return false;
-  for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.')) return false;
-  }
+  const minSegments = segments[0] === 'movies' ? 2 : 3;
+  if (segments.length < minSegments) return false;
+  if (!isValidSegments(segments)) return false;
   const last = segments[segments.length - 1];
   return /\.mp4$/i.test(last);
+}
+
+/** 媒体库封面文件名（按优先级） */
+const LIBRARY_POSTER_CANDIDATES = [
+  'poster.jpg',
+  'poster.jpeg',
+  'poster.png',
+  'poster.webp',
+  'folder.jpg',
+  'folder.jpeg',
+  'folder.png',
+  'folder.webp',
+] as const;
+
+/** 按文件名（忽略大小写）判断是不是媒体库封面文件 */
+export function isLibraryPosterFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (LIBRARY_POSTER_CANDIDATES as readonly string[]).includes(lower);
+}
+
+/** 封面文件的 Content-Type（不认识的扩展名返回 null） */
+export function libraryPosterContentType(relPath: string): string | null {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
+/**
+ * 封面路径白名单：只允许读取 LIBRARY_ROOT 下 movies/tv/variety 目录里的封面文件
+ * （poster/folder + jpg/jpeg/png/webp，位于剧名/影片目录或子目录，至少 3 段）。
+ */
+export function isLibraryPosterPath(relPath: string): boolean {
+  if (!relPath) return false;
+  if (relPath.includes('\0') || relPath.includes('\\')) return false;
+  if (relPath.startsWith('/')) return false;
+  const segments = relPath.split('/');
+  if (segments.length < 3) return false;
+  if (!LIBRARY_MEDIA_ROOTS.has(segments[0])) return false;
+  if (!isValidSegments(segments)) return false;
+  return isLibraryPosterFileName(segments[segments.length - 1]);
 }

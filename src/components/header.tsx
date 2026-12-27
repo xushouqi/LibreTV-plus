@@ -112,6 +112,9 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
               关于
             </HeaderLink>
             <ThemeToggle />
+            <HeaderLink href="/library" active={pathname === '/library'}>
+              媒体库
+            </HeaderLink>
             <IconButton label="观看历史" onClick={() => setHistoryOpen(true)}>
               <Icon name="clock" />
             </IconButton>
@@ -161,6 +164,9 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
               </MenuRow>
               <MenuRow href="/about" active={pathname === '/about'} icon="alert" onNavigate={closeMenu}>
                 关于
+              </MenuRow>
+              <MenuRow href="/library" active={pathname === '/library'} icon="film" onNavigate={closeMenu}>
+                媒体库
               </MenuRow>
               <MenuAction
                 icon="clock"

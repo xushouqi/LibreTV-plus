@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from '@/lib/library-config';
-import { isLibraryMediaPath, parseByteRange } from '@/lib/library-file';
+import { isLibraryMediaPath, normalizeLibraryRelPath, parseByteRange } from '@/lib/library-file';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -17,26 +17,12 @@ export const dynamic = 'force-dynamic';
  * 供 <video> 拖动与断点续播。手动放进媒体库的文件同样可播。
  * 不能复用 /api/proxy：那个路由只接受 http(s) 目标、SSRF 拦截内网地址且有 8s 总超时。
  */
-function parseRelPath(raw: string | null): string | null {
-  if (!raw) return null;
-  let p = raw.trim();
-  try {
-    // 兼容未解码/已解码两种传参
-    p = decodeURIComponent(p);
-  } catch {
-    /* 保持原样 */
-  }
-  p = p.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!p || p.includes('\0')) return null;
-  return p;
-}
-
 async function handleFile(req: Request, headOnly: boolean): Promise<Response> {
   const guarded = guardRequest(req);
   if (guarded) return guarded;
   if (!isLibraryEnabled()) return jsonError('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）', 503);
 
-  const relPath = parseRelPath(new URL(req.url).searchParams.get('path'));
+  const relPath = normalizeLibraryRelPath(new URL(req.url).searchParams.get('path'));
   if (!relPath) return jsonError('缺少文件路径参数 path', 400);
 
   let absPath: string;

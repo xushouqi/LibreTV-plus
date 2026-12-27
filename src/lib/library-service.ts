@@ -25,8 +25,10 @@ import type {
  * 入库任务服务端队列（进程内单例 + 磁盘持久化）。
  *
  * 持久化：`<LIBRARY_DATA_DIR>/library-tasks.json`（原子写：tmp + rename）。
- * 进程重启后：waiting 继续排队，downloading/processing 视为被中断 → 重置为 waiting 重跑
- * （下载器不支持分片级断点，重跑整集）。并发默认 1（8GB 内存的 NAS 上避免互相抢内存/带宽）。
+ * 进程重启后：waiting 继续排队，downloading/processing 视为被中断 → 重置为 waiting 继续
+ * （下载器支持**分片级断点续传**：已解密分片缓存在 `<tmpDir>/<taskId>/video.mp4.segs/`，
+ * 重跑跳过已完成分片；因此任务目录在失败/中断时保留，只在成功或删除任务时清理）。
+ * 并发默认 1（8GB 内存的 NAS 上避免互相抢内存/带宽）。
  */
 
 interface LibraryStoreState {
@@ -104,23 +106,56 @@ export async function ensureLibraryLoaded(): Promise<void> {
   let changed = false;
   for (const t of state.tasks) {
     if (t.status === 'downloading' || t.status === 'processing') {
+      // 被中断的任务：回到队列等待续传。segmentsDone/Total 保留，进度按已缓存分片恢复
       t.status = 'waiting';
-      t.progress = 0;
-      t.segmentsDone = 0;
+      t.progress =
+        t.segmentsTotal > 0 && t.segmentsDone > 0
+          ? Math.min(99, Math.round((t.segmentsDone / t.segmentsTotal) * 100))
+          : 0;
       t.error = undefined;
       t.updatedAt = Date.now();
       changed = true;
     }
   }
   if (changed) await persistTasks();
-  // 清理上次异常退出遗留的临时目录
-  try {
-    const entries = await fsp.readdir(cfg.tmpDir).catch(() => [] as string[]);
-    await Promise.all(
-      entries.map((name) => fsp.rm(path.join(cfg.tmpDir, name), { recursive: true, force: true }).catch(() => {}))
-    );
-  } catch { /* 忽略 */ }
+  // 清理临时目录：只保留仍可能续传（未完成/失败待重试）的任务目录，
+  // 其余（孤儿目录、已完成/已删除任务的残留）一律删掉。
+  const keep = new Set(
+    state.tasks
+      .filter((t) => t.status !== 'completed')
+      .map((t) => t.id)
+  );
+  const entries = await fsp.readdir(cfg.tmpDir).catch(() => [] as string[]);
+  await Promise.all(
+    entries
+      .filter((name) => !keep.has(name))
+      .map((name) => fsp.rm(path.join(cfg.tmpDir, name), { recursive: true, force: true }).catch(() => {}))
+  );
+  // 过期分段缓存清理：失败任务保留缓存供续传，但长期不重试的旧缓存要回收，
+  // 否则会一直占着 /media 空间（按缓存 mtime 判断，任务等待/下载中不动）
+  await sweepStaleSegmentCaches(cfg, state.tasks, keep);
   schedulePump();
+}
+
+/** 分段缓存最长保留天数（超期且任务非等待/下载中则清掉） */
+const STALE_SEGMENT_CACHE_DAYS = 14;
+
+/** 清理超期未动的分段缓存（启动时执行一次） */
+async function sweepStaleSegmentCaches(cfg: LibraryConfig, tasks: LibraryTask[], keep: Set<string>): Promise<void> {
+  const cutoff = Date.now() - STALE_SEGMENT_CACHE_DAYS * 24 * 60 * 60 * 1000;
+  for (const t of tasks) {
+    if (!keep.has(t.id)) continue;
+    if (t.status === 'waiting' || t.status === 'downloading' || t.status === 'processing') continue;
+    const dir = path.join(cfg.tmpDir, t.id);
+    try {
+      const st = await fsp.stat(dir);
+      if (st.mtimeMs >= cutoff) continue;
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      console.info(`[LibreTV] 清理过期入库缓存：${t.title}（${t.id}）`);
+    } catch {
+      /* 目录不存在或无权限，忽略 */
+    }
+  }
 }
 
 /** 校验并规范化创建请求 */
@@ -321,7 +356,7 @@ export async function getLibraryTask(id: string): Promise<LibraryTask | undefine
   return getState().tasks.find((t) => t.id === id);
 }
 
-/** 取消任务：运行中则 abort，等待中直接取消 */
+/** 取消任务：运行中则 abort，等待中直接取消（两种情况都清掉分段缓存，避免占用与误续传） */
 export async function cancelLibraryTask(id: string): Promise<LibraryTask | undefined> {
   await ensureLibraryLoaded();
   const state = getState();
@@ -333,13 +368,21 @@ export async function cancelLibraryTask(id: string): Promise<LibraryTask | undef
     if (task.status === 'waiting') {
       task.status = 'failed';
       task.error = '已取消';
+      task.progress = 0;
       task.finishedAt = Date.now();
       task.updatedAt = Date.now();
+      await dropTaskCache(id);
       await persistTasks();
     }
-    // 运行中的任务由 runTask 的 abort 处理逻辑落状态
+    // 运行中的任务由 runTask 的 abort 处理逻辑落状态并清理缓存
   }
   return task;
+}
+
+/** 清掉任务的临时目录（含分段缓存）：成功、删除、取消时调用 */
+async function dropTaskCache(taskId: string): Promise<void> {
+  const cfg = getLibraryConfig();
+  await fsp.rm(path.join(cfg.tmpDir, taskId), { recursive: true, force: true }).catch(() => {});
 }
 
 /** 重试任务：仅终态（failed/completed）可重试，回到等待队列 */
@@ -348,10 +391,14 @@ export async function retryLibraryTask(id: string): Promise<LibraryTask | undefi
   const task = getState().tasks.find((t) => t.id === id);
   if (!task) return undefined;
   if (task.status !== 'failed' && task.status !== 'completed') return task;
+  // 已完成的重新入库（如换源）：旧分段缓存不能复用，先清掉
+  if (task.status === 'completed') await dropTaskCache(task.id);
+  // 分片级续传：保留 segmentsDone/segmentsTotal（进度按已缓存分片恢复）
   task.status = 'waiting';
-  task.progress = 0;
-  task.segmentsDone = 0;
-  task.segmentsTotal = 0;
+  task.progress =
+    task.segmentsTotal > 0 && task.segmentsDone > 0
+      ? Math.min(99, Math.round((task.segmentsDone / task.segmentsTotal) * 100))
+      : 0;
   task.error = undefined;
   task.outputPath = undefined;
   task.jellyfinNotified = undefined;
@@ -364,7 +411,7 @@ export async function retryLibraryTask(id: string): Promise<LibraryTask | undefi
   return task;
 }
 
-/** 删除任务记录（运行中的任务先取消） */
+/** 删除任务记录（运行中的任务先取消；同时清掉该任务的分段缓存） */
 export async function removeLibraryTask(id: string): Promise<boolean> {
   await ensureLibraryLoaded();
   const state = getState();
@@ -375,6 +422,7 @@ export async function removeLibraryTask(id: string): Promise<boolean> {
     state.running.get(id)?.abort();
   }
   state.tasks.splice(idx, 1);
+  await dropTaskCache(id);
   await persistTasks();
   return true;
 }
@@ -401,7 +449,11 @@ async function pump(): Promise<void> {
       next.startedAt = Date.now();
       next.updatedAt = Date.now();
       next.error = undefined;
-      next.progress = 0;
+      // 续传：保留上次已下载进度（真实进度由 onProgress 推进），首次运行保持 0
+      next.progress =
+        next.segmentsTotal > 0 && next.segmentsDone > 0
+          ? Math.min(99, Math.round((next.segmentsDone / next.segmentsTotal) * 100))
+          : 0;
       const ctrl = new AbortController();
       state.running.set(next.id, ctrl);
       await persistTasks();
@@ -469,25 +521,39 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
   const taskId = task.id;
   const tmpDirAbs = path.join(cfg.tmpDir, taskId);
   const tmpVideoAbs = path.join(tmpDirAbs, 'video.mp4');
+  const segCacheAbs = `${tmpVideoAbs}.segs`;
   const timer = setTimeout(() => ctrl.abort(new Error('任务超时')), cfg.taskTimeoutMs);
 
-  const fail = async (message: string): Promise<void> => {
+  /**
+   * 失败收尾。keepCache 区分是否保留分段缓存供续传：
+   *   - 普通下载失败/超时 → 保留（重试时跳过已缓存分片）；
+   *   - 用户取消（已取消）→ 清理，避免无用缓存占空间。
+   * 失败任务的进度归零：下载接近尾声（如 1834/1838 片 → 100%）时失败，
+   * 若保留 100% 会让界面显示「失败 · 100%」自相矛盾；segmentsDone/Total 保留。
+   */
+  // 是否在任务结束时保留临时目录（含分段缓存）：仅「失败且非取消」时为 true
+  let retainTmp = false;
+
+  const fail = async (message: string, keepCache = true): Promise<void> => {
     task.status = 'failed';
     task.error = message;
-    // 失败任务的进度归零：下载接近尾声（如 1834/1838 片 → 100%）时失败，
-    // 若保留 100% 会让界面显示「失败 · 100%」自相矛盾。segmentsDone/Total
-    // 保留供排查，但进度条与百分比都以 progress 为准，不再显示。
     task.progress = 0;
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
-    await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
+    retainTmp = keepCache;
+    if (!keepCache) {
+      await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
+    } else {
+      // 保留分段缓存，只清掉不完整的 .part 视频文件
+      await fsp.rm(`${tmpVideoAbs}.part.mp4`, { force: true }).catch(() => {});
+    }
     await persistTasks();
   };
 
   try {
     // 出队到实际开始之间可能已被取消：先查一次，避免为一个已取消的任务启动下载
     if (ctrl.signal.aborted) {
-      await fail('已取消');
+      await fail('已取消', false);
       return;
     }
     await fsp.mkdir(tmpDirAbs, { recursive: true });
@@ -513,12 +579,18 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
         signal: ctrl.signal,
         segmentTimeoutMs: cfg.segmentTimeoutMs,
         onProgress,
+        segmentCacheDir: segCacheAbs,
       });
     } catch (err) {
       if (ctrl.signal.aborted) {
         const reason = ctrl.signal.reason;
         const msg = reason instanceof Error ? reason.message : '任务已取消';
-        await fail(msg === 'This operation was aborted' ? '已取消' : msg);
+        // 用户取消 → 清掉分段缓存；超时（保留缓存，重试可续传）
+        if (msg === 'This operation was aborted' || msg === '已取消' || msg === '任务已取消') {
+          await fail('已取消', false);
+        } else {
+          await fail(msg);
+        }
         return;
       }
       await fail(err instanceof Error ? err.message : String(err));
@@ -584,13 +656,16 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
     }
   } catch (err) {
     if (ctrl.signal.aborted) {
-      await fail('已取消');
+      await fail('已取消', false);
       return;
     }
     await fail(err instanceof Error ? err.message : String(err));
   } finally {
     clearTimeout(timer);
-    await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
+    // 失败且需续传时保留临时目录（含分段缓存）；成功/取消/其它错误一律清掉
+    if (!retainTmp) {
+      await fsp.rm(tmpDirAbs, { recursive: true, force: true }).catch(() => {});
+    }
     state.running.delete(taskId);
     schedulePump();
   }

@@ -126,7 +126,7 @@ describe('downloadToFile · HLS', () => {
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
-  it('分片 404（确定性缺失）立即失败，不重试且清理临时文件', async () => {
+  it('分片 404（确定性缺失）立即失败，不重试且清理临时文件（保留已缓存分片）', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
     const out = path.join(dir, 'video.mp4');
     const fetchMock = vi.fn(async (url: string) => {
@@ -141,8 +141,13 @@ describe('downloadToFile · HLS', () => {
     // 分片 2 只请求了一次（4xx 不重试）
     const seg1Calls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('seg1.ts'));
     expect(seg1Calls.length).toBe(1);
+    // 不完整的 .part 视频已清掉，已成功的分片 1 留在分段缓存里（断点续传用）
     const files = await fsp.readdir(dir);
-    expect(files).toEqual([]);
+    expect(files.filter((f) => f.includes('.part'))).toEqual([]);
+    expect(files.filter((f) => !f.endsWith('.segs'))).toEqual([]);
+    const cached = await fsp.readdir(`${out}.segs`);
+    expect(cached).toContain('000001.ts');
+    expect(cached).not.toContain('000002.ts');
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
@@ -180,6 +185,83 @@ describe('downloadToFile · HLS', () => {
     await expect(
       downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out })
     ).rejects.toThrow(/BYTERANGE/);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('分片级断点续传：失败续跑跳过已缓存分片，不重下', async () => {
+    // 3 分片列表：第一次下载在分片 2 失败（已缓存 1 片），第二次只应请求 seg1/seg2
+    const list = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXTINF:4.0,', 'seg0.ts',
+      '#EXTINF:4.0,', 'seg1.ts',
+      '#EXTINF:4.0,', 'seg2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    let failSeg1 = true;
+    const fetchCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        fetchCalls.push(url);
+        if (url.endsWith('index.m3u8')) return okResponse(list, { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('seg1.ts') && failSeg1) return new Response('busy', { status: 503 });
+        if (url.endsWith('.ts')) return okResponse(new Uint8Array([0x47, 0x00, 0x01]), { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+    // 第一次：seg0 成功入缓存，seg1 503 重试后失败
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, segmentTimeoutMs: 1000 })
+    ).rejects.toThrow(/分片 2 下载失败/);
+    expect(fetchCalls.filter((u) => u.endsWith('seg0.ts'))).toHaveLength(1);
+    // 缓存目录里有 1 片（解密后 TS）且无 .part 残留
+    const segDir = `${out}.segs`;
+    expect(await fsp.readdir(segDir)).toEqual(expect.arrayContaining(['000001.ts', 'meta.json']));
+    expect((await fsp.readdir(dir)).filter((f) => f.includes('.part'))).toEqual([]);
+
+    // 第二次：seg0 命中缓存不再请求，只下 seg1、seg2
+    failSeg1 = false;
+    fetchCalls.length = 0;
+    const reports: Array<{ current: number; total: number; percentage: number }> = [];
+    const result = await downloadToFile({
+      url: 'https://cdn.example.com/show/index.m3u8',
+      outputFile: out,
+      onProgress: (p) => reports.push({ current: p.current, total: p.total, percentage: p.percentage }),
+    });
+    expect(result.kind).toBe('hls');
+    expect(fetchCalls.filter((u) => u.endsWith('seg0.ts'))).toHaveLength(0);
+    expect(fetchCalls.filter((u) => u.endsWith('seg1.ts'))).toHaveLength(1);
+    expect(fetchCalls.filter((u) => u.endsWith('seg2.ts'))).toHaveLength(1);
+    // 3 片都推送了（含缓存命中的 seg0），进度最终 100%
+    expect(reports.at(-1)).toMatchObject({ current: 3, total: 3, percentage: 100 });
+    expect((await fsp.readFile(out)).length).toBe(3 * 4);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('分段缓存指纹不匹配（换源/清单变化）时整目录作废重下', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const segDir = `${out}.segs`;
+    await fsp.mkdir(segDir, { recursive: true });
+    await fsp.writeFile(path.join(segDir, '000001.ts'), Buffer.from('STALE'));
+    await fsp.writeFile(path.join(segDir, 'meta.json'), JSON.stringify({ fingerprint: 'old', total: 2 }));
+    const fetchCalls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        fetchCalls.push(url);
+        if (url.endsWith('index.m3u8')) return okResponse(PLAYLIST, { 'content-type': 'application/vnd.apple.mpegurl' });
+        return okResponse(new Uint8Array([0x47]), { 'content-type': 'video/mp2t' });
+      })
+    );
+    await downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out });
+    // 旧缓存分片作废 → 两个分片都重新请求
+    expect(fetchCalls.filter((u) => u.endsWith('seg0.ts'))).toHaveLength(1);
+    expect(fetchCalls.filter((u) => u.endsWith('seg1.ts'))).toHaveLength(1);
+    expect(await fsp.readFile(path.join(segDir, '000001.ts'), 'utf8')).not.toBe('STALE');
     await fsp.rm(dir, { recursive: true, force: true });
   });
 
@@ -288,6 +370,44 @@ describe('downloadToFile · 分段加密（AES-128 段 + METHOD=NONE 明文段�
     // 失败后清理临时文件
     const files = (await fsp.readdir(dir)).filter((f) => f.includes('.part'));
     expect(files).toEqual([]);
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
+  it('分段加密 + 断点续传：已解密分片入缓存，续跑不再请求、不再解密，整集仍完整', async () => {
+    // 加密 2 片 + 明文 1 片；第一次在第 2 片（加密段）失败，第 1 片（解密后）应留着
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));
+    const out = path.join(dir, 'video.mp4');
+    const cipher = new Uint8Array(await encryptTs());
+    let failEnc2 = true;
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        if (url.endsWith('index.m3u8')) return okResponse(segmentedPlaylist(), { 'content-type': 'application/vnd.apple.mpegurl' });
+        if (url.endsWith('key.bin')) return okResponse(KEY_BYTES);
+        if (url.endsWith('enc.ts')) return okResponse(cipher, { 'content-type': 'video/mp2t' });
+        if (url.endsWith('enc2.ts')) return failEnc2 ? new Response('busy', { status: 503 }) : okResponse(cipher, { 'content-type': 'video/mp2t' });
+        if (url.endsWith('plain-ad.ts')) return okResponse(PLAIN_AD, { 'content-type': 'video/mp2t' });
+        return new Response('not found', { status: 404 });
+      })
+    );
+    await expect(
+      downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out, segmentTimeoutMs: 1000 })
+    ).rejects.toThrow(/分片 3 下载失败/);
+    // 第 1 片已解密写入缓存（不是密文）：缓存内容与明文 TS 一致
+    const cached = new Uint8Array(await fsp.readFile(`${out}.segs/000001.ts`));
+    expect(cached).toEqual(PLAIN_TS);
+
+    failEnc2 = false;
+    calls.length = 0;
+    const result = await downloadToFile({ url: 'https://cdn.example.com/show/index.m3u8', outputFile: out });
+    expect(result.kind).toBe('hls');
+    // enc.ts 与 plain-ad.ts 都已入缓存不再请求，只补下失败的第 3 片 enc2.ts
+    expect(calls.filter((u) => u.endsWith('enc.ts'))).toHaveLength(0);
+    expect(calls.filter((u) => u.endsWith('enc2.ts'))).toHaveLength(1);
+    expect(calls.filter((u) => u.endsWith('plain-ad.ts'))).toHaveLength(0);
+    expect((await fsp.readFile(out)).length).toBe(3 * 4);
     await fsp.rm(dir, { recursive: true, force: true });
   });
 });

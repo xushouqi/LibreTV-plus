@@ -5,7 +5,7 @@ import path from 'node:path';
 
 // 可控的下载器替身：测试按需让任务成功 / 失败 / 卡住
 const downloadControl = {
-  impl: null as null | ((opts: { url: string; outputFile: string; signal?: AbortSignal; onProgress?: (p: { current: number; total: number; percentage: number; status: 'downloading' | 'processing' }) => void }) => Promise<{ durationSeconds: number; kind: 'hls' | 'direct' }>),
+  impl: null as null | ((opts: { url: string; outputFile: string; signal?: AbortSignal; segmentCacheDir?: string; onProgress?: (p: { current: number; total: number; percentage: number; status: 'downloading' | 'processing' }) => void }) => Promise<{ durationSeconds: number; kind: 'hls' | 'direct' }>),
 };
 
 vi.mock('./library-downloader', () => ({
@@ -168,10 +168,12 @@ describe('入库任务生命周期', () => {
     expect(epNfo).toContain('<genre>综艺</genre>');
   });
 
-  it('下载失败：任务标记 failed、错误可读、无残缺文件', async () => {
+  it('下载失败：任务标记 failed、错误可读、无残缺文件；分段缓存保留供续传', async () => {
     downloadControl.impl = async (opts) => {
       await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
-      await fsp.writeFile(opts.outputFile, Buffer.from('部分数据'));
+      await fsp.writeFile(`${opts.outputFile}.part.mp4`, Buffer.from('部分数据'));
+      await fsp.mkdir(opts.segmentCacheDir!, { recursive: true });
+      await fsp.writeFile(path.join(opts.segmentCacheDir!, '000001.ts'), Buffer.from('seg1'));
       throw new Error('分片 3 源站缺失（HTTP 404）');
     };
     const task = await service.createLibraryTask({
@@ -183,12 +185,80 @@ describe('入库任务生命周期', () => {
     const failed = (await service.getLibraryTask(task.id))!;
     expect(failed.error).toContain('分片 3 源站缺失');
     expect(failed.outputPath).toBeUndefined();
+    expect(failed.progress).toBe(0);
     // 最终目录没被创建
     await expect(fsp.stat(path.join(root, 'movies'))).rejects.toThrow();
-    // 临时目录已清空
+    // 不完整的 .part 视频已清掉，但任务目录与分段缓存保留（供重试续传）
+    const taskDir = path.join(root, '.libretv-tmp', task.id);
+    expect((await fsp.readdir(taskDir)).filter((f) => f.includes('.part'))).toEqual([]);
+    expect(await fsp.readFile(path.join(taskDir, 'video.mp4.segs', '000001.ts'), 'utf8')).toBe('seg1');
+  });
+
+  it('失败重试：把上次的分段缓存目录传给下载器，续传后成功并清掉临时目录', async () => {
+    const seenCacheDirs: string[] = [];
+    let fail = true;
+    downloadControl.impl = async (opts) => {
+      seenCacheDirs.push(opts.segmentCacheDir!);
+      await fsp.mkdir(path.dirname(opts.outputFile), { recursive: true });
+      await fsp.mkdir(opts.segmentCacheDir!, { recursive: true });
+      if (fail) {
+        await fsp.writeFile(path.join(opts.segmentCacheDir!, '000001.ts'), Buffer.from('seg1'));
+        opts.onProgress?.({ current: 1, total: 4, percentage: 25, status: 'downloading' });
+        throw new Error('分片 2 下载失败（HTTP 503）');
+      }
+      await fsp.writeFile(opts.outputFile, Buffer.from('OK'));
+      opts.onProgress?.({ current: 4, total: 4, percentage: 100, status: 'downloading' });
+      return { durationSeconds: 60, kind: 'hls' };
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '续传片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'failed');
+    const failed = (await service.getLibraryTask(task.id))!;
+    expect(failed.segmentsDone).toBe(1);
+    expect(failed.segmentsTotal).toBe(4);
+    expect(failed.progress).toBe(0);
+    // 重试：状态回等待队列，进度按上一次的 1/4 恢复，不再从 0 开始显示
+    fail = false;
+    const retried = await service.retryLibraryTask(task.id);
+    expect(['waiting', 'downloading']).toContain(retried?.status);
+    expect(retried?.progress).toBe(25);
+    expect(retried?.segmentsDone).toBe(1);
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'completed');
+    const done = (await service.getLibraryTask(task.id))!;
+    expect(done.progress).toBe(100);
+    // 两次调用用的是同一个分段缓存目录（同一 taskId 的 tmp 目录下）
+    expect(seenCacheDirs).toHaveLength(2);
+    expect(seenCacheDirs[0]).toBe(seenCacheDirs[1]);
+    expect(seenCacheDirs[0]).toBe(path.join(root, '.libretv-tmp', task.id, 'video.mp4.segs'));
+    // 成功后整个任务临时目录被清掉
     await waitFor(async () => {
-      const tmpLeft = await fsp.readdir(path.join(root, '.libretv-tmp')).catch(() => []);
-      return tmpLeft.length === 0;
+      const left = await fsp.readdir(path.join(root, '.libretv-tmp')).catch(() => []);
+      return left.length === 0;
+    });
+  });
+
+  it('取消运行中的任务：清掉分段缓存（不留给下次续传）', async () => {
+    downloadControl.impl = async (opts) => {
+      await fsp.mkdir(path.join(opts.segmentCacheDir!), { recursive: true });
+      await fsp.writeFile(path.join(opts.segmentCacheDir!, '000001.ts'), Buffer.from('seg1'));
+      return new Promise((_resolve, reject) => {
+        opts.signal?.addEventListener('abort', () => reject(new Error('任务已取消')), { once: true });
+      });
+    };
+    const task = await service.createLibraryTask({
+      kind: 'movie',
+      title: '取消清缓存片',
+      url: 'https://cdn.example.com/movie/index.m3u8',
+    });
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'downloading');
+    await service.cancelLibraryTask(task.id);
+    await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'failed');
+    await waitFor(async () => {
+      const left = await fsp.readdir(path.join(root, '.libretv-tmp')).catch(() => []);
+      return left.length === 0;
     });
   });
 
@@ -444,6 +514,56 @@ describe('任务磁盘持久化与状态接口', () => {
     const tasks = await service.listLibraryTasks();
     expect(tasks).toHaveLength(1);
     expect(tasks[0].status).toBe('completed');
+  });
+
+  it('重启恢复：被中断的下载任务回 waiting 且保留分段缓存、恢复进度；孤儿目录被清理', async () => {
+    // 直接构造「下了一半被进程杀掉」的持久化现场（不启动下载器）
+    const taskId = 'interrupted-task';
+    const tasksPath = path.join(dataDir, 'library-tasks.json');
+    const taskDir = path.join(root, '.libretv-tmp', taskId);
+    await fsp.mkdir(path.join(taskDir, 'video.mp4.segs'), { recursive: true });
+    await fsp.writeFile(path.join(taskDir, 'video.mp4.segs', '000001.ts'), Buffer.from('seg1'));
+    // 一个不属于任何任务的孤儿目录（模拟已删除任务留下的残留）
+    await fsp.mkdir(path.join(root, '.libretv-tmp', 'orphan-task'), { recursive: true });
+    await fsp.writeFile(path.join(root, '.libretv-tmp', 'orphan-task', 'junk'), 'x');
+    await fsp.writeFile(
+      tasksPath,
+      JSON.stringify({
+        tasks: [
+          {
+            id: taskId,
+            kind: 'movie',
+            title: '中断续传片',
+            season: 0,
+            episode: 0,
+            url: 'https://cdn.example.com/movie/index.m3u8',
+            meta: {},
+            status: 'downloading',
+            progress: 25,
+            segmentsDone: 30,
+            segmentsTotal: 120,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    // 下载器永远挂起：恢复后调度继续跑，但不会完成/清缓存，断言稳定
+    downloadControl.impl = async () => new Promise(() => {});
+    const tasks = await service.listLibraryTasks();
+    const recovered = tasks.find((t) => t.id === taskId)!;
+    // 从 downloading 重置回队列（listLibraryTasks 内已触发 pump，可能立刻又被调度为 downloading）
+    expect(['waiting', 'downloading']).toContain(recovered.status);
+    // 进度按已缓存分片恢复（30/120=25%），不归零
+    expect(recovered.segmentsDone).toBe(30);
+    expect(recovered.segmentsTotal).toBe(120);
+    expect(recovered.progress).toBe(25);
+    expect(recovered.error).toBeUndefined();
+    // 分段缓存保留，孤儿目录被清掉
+    expect(await fsp.readFile(path.join(taskDir, 'video.mp4.segs', '000001.ts'), 'utf8')).toBe('seg1');
+    expect(await fsp.readdir(path.join(root, '.libretv-tmp'))).toEqual([taskId]);
   });
 
   it('状态接口：配置/磁盘/并发/Jellyfin 未配置', async () => {

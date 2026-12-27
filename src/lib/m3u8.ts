@@ -211,9 +211,11 @@ function stripMarkedAdGroups(m3u8Content: string): string {
 
 /**
  * 中插广告段的时长判定阈值。dytt 式源（正片段本身就 15~40s 交替）绝不能
- * 触发本规则，因此除了「段超短」还要求「前后邻段都足够长」——两长夹一短
- * 才视为插入广告（实测 phimgood 源：298s/1198s/2163s/1737s/588s 长正片段
- * 之间夹 4 个 15~19s 广告段）。
+ * 触发本规则，因此除了「段超短」还要求「邻接长段足够长」——两长夹一短（中插）
+ * 或一长接一短（片尾贴片）才视为插入广告（实测 phimgood 源：298s/1198s/2163s/
+ * 1737s/588s 长正片段之间夹 4 个 15~19s 广告段；360 资源正片为 2s 级加密段，
+ * 每个 DISCONTINUITY 边界都夹 4 片 17.6s 的 METHOD=NONE 明文广告，其中最后一组
+ * 在文件末尾、没有后继组）。
  */
 const INTERSTITIAL_MAX_SECONDS = 30;
 const INTERSTITIAL_NEIGHBOR_MIN_SECONDS = 120;
@@ -252,10 +254,13 @@ function scanGroups(lines: string[], isDisc: (l: string) => boolean, isSegment: 
 }
 
 /**
- * 剔除「长正片段之间的超短插入段」（URL 无特征的纯时长型中插广告）。
- * 判定：段时长 ≤ 30s，且前后邻段时长都 ≥ 120s。基于原始分组一次性评估，
- * 不级联；dytt 式「全片都是短段」的源因邻段不满足长段条件而完全不触发。
- * 首组交由片头启发式处理，本函数只看 k ≥ 1 的组。
+ * 剔除「正片段之间 / 片尾的超短插入段」（URL 无特征的纯时长型中插广告与片尾贴片）。
+ * 判定：段时长 ≤ 30s，且前邻段时长 ≥ 120s 且（存在后邻时）后邻段时长也 ≥ 120s。
+ * 末组（无后继）只需前邻够长即可判定——实测 360 资源把 4 片 17.6s 的明文广告段
+ * 放在每个 DISCONTINUITY 边界与文件末尾，尾部那组没有 next，旧实现据此放过，
+ * 导致入库每集都要多下 4 片广告（下载器按分片解密时还会把它们当密文解而失败）。
+ * 基于原始分组一次性评估，不级联；dytt 式「全片都是短段」的源因邻段不满足
+ * 长段条件而完全不触发。首组交由片头启发式处理，本函数只看 k ≥ 1 的组。
  */
 function stripInterstitialAdGroups(m3u8Content: string): string {
   if (!m3u8Content) return '';
@@ -275,12 +280,22 @@ function stripInterstitialAdGroups(m3u8Content: string): string {
     if (g.count === 0 || g.discLine < 0) continue;
     if (g.seconds <= 0 || g.seconds > INTERSTITIAL_MAX_SECONDS) continue;
     if (!prev || prev.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
-    if (!next || next.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
+    if (next && next.seconds < INTERSTITIAL_NEIGHBOR_MIN_SECONDS) continue;
+    // 末组（无后邻）额外要求至少 2 片：单片短尾多半是正片末尾被单独拆出的一小段
+    // （如柯南实测结构 …0000311.ts | DISCONTINUITY | 0000312.ts 只有 1 片 1s），不能当广告删
+    if (!next && g.count < 2) continue;
     drop[g.discLine] = true;
     for (let i = g.start; i < g.end; i++) {
       const t = lines[i].trim();
-      if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP')) continue;
+      // KEY/MAP 可能被后续正片复用，保留；末组会包住文件尾的 #EXT-X-ENDLIST，必须保留（否则 VOD 变直播）
+      if (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP') || t.startsWith('#EXT-X-ENDLIST')) continue;
       drop[i] = true;
+    }
+    // 广告组内的 METHOD=NONE 保留下来会紧跟在前一组正片的 AES-128 KEY 后面，
+    // 把后续正片的 KEY 清掉（解析器按 METHOD=NONE 清空当前 KEY）→ 必须一并删除。
+    // 紧邻广告组之前、属于正片组自己的 KEY 不属于 g 的区间，不受影响。
+    for (let i = g.start; i < g.end; i++) {
+      if (lines[i].trim().startsWith('#EXT-X-KEY') && /METHOD=NONE/i.test(lines[i])) drop[i] = true;
     }
   }
   if (!drop.some(Boolean)) return m3u8Content;

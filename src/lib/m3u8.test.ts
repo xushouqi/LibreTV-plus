@@ -274,7 +274,7 @@ describe('stripAdGroups · 长片间超短中插（phimgood 结构）', () => {
     expect(stripAdGroups(short)).toBe(short);
   });
 
-  it('末组短段（无后邻）保守放过', () => {
+  it('末组短段（无后邻）：前邻够长时视为片尾贴片剔除，保留 EXT-X-ENDLIST', () => {
     const lines = [
       '#EXTM3U',
       ...group(300, 'a'),
@@ -282,7 +282,67 @@ describe('stripAdGroups · 长片间超短中插（phimgood 结构）', () => {
       ...group(20, 'tail'),
       '#EXT-X-ENDLIST',
     ].join('\n');
+    const out = stripAdGroups(lines);
+    expect(out).not.toContain('tail0.ts');
+    expect(out).toContain('a0.ts');
+    // VOD 标记不能随广告段一起被删（否则播放器把点播当直播）
+    expect(out).toContain('#EXT-X-ENDLIST');
+    expect(out).not.toContain('#EXT-X-DISCONTINUITY');
+  });
+
+  it('末组短段但前邻不够长时不剔除（dytt 式全短段源不被本规则误伤）', () => {
+    const lines = [
+      '#EXTM3U',
+      ...group(40, 'a'),
+      '#EXT-X-DISCONTINUITY',
+      ...group(20, 'tail'),
+      '#EXT-X-ENDLIST',
+    ].join('\n');
     expect(stripAdGroups(lines)).toBe(lines);
+  });
+
+  it('末组只有 1 片时不剔除（正片末尾残片，柯南实测结构）', () => {
+    const lines = [
+      '#EXTM3U',
+      ...group(300, 'a'),
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:1,',
+      'last.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    expect(stripAdGroups(lines)).toBe(lines);
+  });
+
+  it('360 资源结构：AES-128 正片段之间的 METHOD=NONE 明文广告段（含片尾那组）全部剔除', () => {
+    // 实测 vod1.maowushi.com（见 E:\Temp\chk_*.m3u8）：每组前先 DISCONTINUITY 再声明 KEY；
+    // 正片组 2s/片 AES-128（单组 >120s），中间与片尾夹 4 片明文广告（5+5+5+2.567=17.567s），
+    // 片尾那组紧贴 ENDLIST、没有后继组。剔除后后续正片的 AES KEY 仍完整保留。
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-PLAYLIST-TYPE:VOD'];
+    const enc = (name: string, leadDisc: boolean) => {
+      if (leadDisc) lines.push('#EXT-X-DISCONTINUITY');
+      lines.push('#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"');
+      for (let i = 0; i < 60; i++) lines.push('#EXTINF:2,', `${name}${i}.ts`); // 120s
+    };
+    const ad = (name: string) => {
+      lines.push('#EXT-X-DISCONTINUITY', '#EXT-X-KEY:METHOD=NONE');
+      for (const [i, d] of [5, 5, 5, 2.567].entries()) lines.push(`#EXTINF:${d},`, `${name}${i}.ts`);
+    };
+    enc('a', false);
+    ad('ad1');
+    enc('b', true);
+    ad('ad2');
+    lines.push('#EXT-X-ENDLIST');
+    const out = stripAdGroups(lines.join('\n'));
+    for (const s of ['ad10.ts', 'ad13.ts', 'ad20.ts', 'ad23.ts']) expect(out).not.toContain(s);
+    for (const s of ['a0.ts', 'a59.ts', 'b0.ts', 'b59.ts']) expect(out).toContain(s);
+    expect(out).toContain('#EXT-X-ENDLIST');
+    // 广告段前的 DISCONTINUITY 随段删除，只剩正片之间的 1 个边界
+    expect(out.match(/#EXT-X-DISCONTINUITY/g)).toHaveLength(1);
+    // 广告组的 METHOD=NONE 不能留下（否则会清掉后续正片生效的 AES KEY）
+    expect(out).not.toContain('METHOD=NONE');
+    // 剔除后解析：b 组仍带 AES KEY，明文段全消失
+    const keys = out.split('\n').filter((l) => l.startsWith('#EXT-X-KEY'));
+    expect(keys).toEqual(['#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"', '#EXT-X-KEY:METHOD=AES-128,URI="/key.bin"']);
   });
 });
 

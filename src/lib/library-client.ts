@@ -35,8 +35,45 @@ export interface LibraryStatus {
   dataDir: string;
   disk: { totalBytes: number; freeBytes: number; minFreeGb: number; ok: boolean };
   concurrency: number;
+  /** 当前正在执行的任务数（「进行中 N」提示） */
+  running: number;
   tasks: number;
   jellyfin: { configured: boolean; url: string; ok?: boolean; error?: string };
+}
+
+/** 并发数范围（与服务端 1-4 档位、安卓缓存下载页一致） */
+export const MIN_LIBRARY_CONCURRENCY = 1;
+export const MAX_LIBRARY_CONCURRENCY = 4;
+
+/** 订阅追更：订阅一部剧集/综艺，当前与后续新集自动入库（后台每小时检查） */
+export interface LibrarySubscription {
+  id: string;
+  kind: Exclude<LibraryKind, 'movie'>;
+  title: string;
+  year?: string;
+  season: number;
+  source: { key: string; name: string; url: string; detail?: string };
+  vodId: string;
+  meta: LibraryTaskRequest['meta'];
+  /** 已处理（入队/入库）的集号 */
+  episodes: number[];
+  totalEpisodes: number;
+  lastCheckedAt: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 创建订阅请求：带详情页已拉到的全集地址，服务端负责把当前集入队并记下订阅 */
+export interface LibrarySubscriptionRequest {
+  kind: Exclude<LibraryKind, 'movie'>;
+  title: string;
+  year?: string;
+  season?: number;
+  source: { key: string; name: string; url: string; detail?: string };
+  vodId: string;
+  episodes: { episode: number; url: string }[];
+  meta?: LibraryTaskRequest['meta'];
 }
 
 export interface LibraryTaskRequest {

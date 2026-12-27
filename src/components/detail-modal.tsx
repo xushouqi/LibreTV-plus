@@ -99,6 +99,11 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
 
   if (!item) return null;
 
+  // 入库弹窗订阅追更需要源配置与影片 ID（与详情请求同一套 resolveSource 口径）
+  const dialogSource = resolveSource(store, item.sourceKey, {
+    url: item.sourceUrl,
+    name: item.sourceName,
+  });
   const episodes = detail ? (reversed ? [...detail.episodes].reverse() : detail.episodes) : [];
   const info = detail?.videoInfo;
 
@@ -277,6 +282,8 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
         // 入库弹窗的「集号」对应原始详情顺序（不随倒序排列变化），这里必须传 detail.episodes
         episodes={detail?.episodes}
         defaultScope="all"
+        source={dialogSource}
+        vodId={item.vodId}
         meta={{
           cover: info?.cover ?? item.pic,
           desc: info?.desc,

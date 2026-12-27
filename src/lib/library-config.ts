@@ -1,9 +1,14 @@
+import fsp from 'node:fs/promises';
 import path from 'node:path';
-import type { LibraryConfig } from './library-types';
+import { MAX_LIBRARY_CONCURRENCY, MIN_LIBRARY_CONCURRENCY } from './library-types';
+import type { LibraryConfig, LibrarySettings } from './library-types';
 
 /**
  * 服务端入库配置：全部由环境变量驱动（TrueNAS 自定义应用里直接写在 compose 的 environment 中）。
  * 每次调用时读取 process.env，便于构建期与运行期分离（Next 构建时不会固化运行配置）。
+ *
+ * 运行时设置（并发数）另外持久化在 `<LIBRARY_DATA_DIR>/library-settings.json`，
+ * 任务界面改并发时写这里，并覆盖 LIBRARY_CONCURRENCY 环境变量——不用重建容器。
  */
 function parseIntEnv(name: string, fallback: number, min = 0): number {
   const raw = process.env[name];
@@ -11,6 +16,91 @@ function parseIntEnv(name: string, fallback: number, min = 0): number {
   const n = parseInt(raw, 10);
   if (!Number.isFinite(n) || n < min) return fallback;
   return n;
+}
+
+/** 并发数夹到 [MIN_LIBRARY_CONCURRENCY, MAX_LIBRARY_CONCURRENCY]（1-4） */
+export function clampConcurrency(n: number): number {
+  return Math.min(Math.max(Math.floor(n), MIN_LIBRARY_CONCURRENCY), MAX_LIBRARY_CONCURRENCY);
+}
+
+/**
+ * 运行时设置在进程内的镜像：getLibraryConfig() 是同步函数（大量调用点），
+ * 不能每次都读盘，所以启动/首次读取时载入一次放这里，改设置时同步更新。
+ */
+interface SettingsCache {
+  dataDir: string;
+  concurrency: number | undefined;
+  loaded: boolean;
+  loading: Promise<void> | null;
+}
+
+const SETTINGS_KEY = '__libretv_library_settings__';
+
+function getSettingsCache(): SettingsCache {
+  const g = globalThis as unknown as Record<string, SettingsCache | undefined>;
+  if (!g[SETTINGS_KEY]) {
+    g[SETTINGS_KEY] = { dataDir: '', concurrency: undefined, loaded: false, loading: null };
+  }
+  return g[SETTINGS_KEY]!;
+}
+
+export function librarySettingsFile(dataDir: string): string {
+  return path.join(dataDir, 'library-settings.json');
+}
+
+/** 从磁盘载入运行时设置（幂等；dataDir 变化时重新载入） */
+export async function loadLibrarySettings(dataDir?: string): Promise<void> {
+  const dir = (dataDir || (process.env.LIBRARY_DATA_DIR || '/data')).trim().replace(/\/+$/, '');
+  const cache = getSettingsCache();
+  if (cache.loaded && cache.dataDir === dir) return;
+  if (cache.loading && cache.dataDir === dir) return cache.loading;
+  cache.dataDir = dir;
+  cache.loading = (async () => {
+    let concurrency: number | undefined;
+    try {
+      const raw = await fsp.readFile(librarySettingsFile(dir), 'utf8');
+      const data = JSON.parse(raw) as LibrarySettings;
+      const n = Number(data?.concurrency);
+      if (Number.isFinite(n) && n >= MIN_LIBRARY_CONCURRENCY) {
+        concurrency = clampConcurrency(n);
+      }
+    } catch {
+      // 文件不存在或损坏：沿用环境变量，不阻断入库
+    }
+    cache.concurrency = concurrency;
+    cache.loaded = true;
+    cache.loading = null;
+  })();
+  return cache.loading;
+}
+
+/** 当前生效的并发数：运行时设置优先，否则 LIBRARY_CONCURRENCY（默认 1） */
+export function getRuntimeConcurrency(): number {
+  const cache = getSettingsCache();
+  if (cache.loaded && cache.concurrency !== undefined) return cache.concurrency;
+  return clampConcurrency(parseIntEnv('LIBRARY_CONCURRENCY', 1, 1));
+}
+
+/** 修改并发数：夹到 1-4、原子写盘、同步更新内存镜像；返回写入后的值 */
+export async function setRuntimeConcurrency(value: number): Promise<number> {
+  const dir = (process.env.LIBRARY_DATA_DIR || '/data').trim().replace(/\/+$/, '');
+  const cache = getSettingsCache();
+  const next = clampConcurrency(Number(value));
+  await fsp.mkdir(dir, { recursive: true });
+  const file = librarySettingsFile(dir);
+  const tmp = `${file}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify({ concurrency: next }, null, 2), 'utf8');
+  await fsp.rename(tmp, file);
+  cache.dataDir = dir;
+  cache.concurrency = next;
+  cache.loaded = true;
+  return next;
+}
+
+/** 测试用：清掉进程内的设置镜像（模拟重启） */
+export function resetLibrarySettingsCache(): void {
+  const g = globalThis as unknown as Record<string, SettingsCache | undefined>;
+  delete g[SETTINGS_KEY];
 }
 
 export function isLibraryEnabled(): boolean {
@@ -27,7 +117,7 @@ export function getLibraryConfig(): LibraryConfig {
     jellyfinRoot,
     dataDir,
     tmpDir,
-    concurrency: Math.min(Math.max(parseIntEnv('LIBRARY_CONCURRENCY', 1, 1), 1), 4),
+    concurrency: getRuntimeConcurrency(),
     minFreeGb: parseIntEnv('LIBRARY_MIN_FREE_GB', 50, 0),
     taskTimeoutMs: parseIntEnv('LIBRARY_TASK_TIMEOUT_MS', 30 * 60 * 1000, 1000),
     segmentTimeoutMs: parseIntEnv('LIBRARY_SEGMENT_TIMEOUT_MS', 20_000, 1000),

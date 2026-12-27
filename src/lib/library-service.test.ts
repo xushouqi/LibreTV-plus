@@ -61,9 +61,20 @@ beforeEach(async () => {
   // 重置进程内状态（测试隔离）
   const g = globalThis as unknown as Record<string, unknown>;
   delete g['__libretv_library_state__'];
+  delete g['__libretv_library_settings__'];
+  const sub = await import('./library-subscriptions');
+  sub.stopSubscriptionScheduler();
+  sub.resetSubscriptionState();
 });
 
 afterEach(async () => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  delete g['__libretv_library_state__'];
+  delete g['__libretv_library_settings__'];
+  delete g['__libretv_library_index__'];
+  const sub = await import('./library-subscriptions');
+  sub.stopSubscriptionScheduler();
+  sub.resetSubscriptionState();
   await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
   await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   delete process.env.LIBRARY_ROOT;
@@ -574,5 +585,58 @@ describe('任务磁盘持久化与状态接口', () => {
     expect(status.disk.ok).toBe(true);
     expect(status.jellyfin.configured).toBe(false);
     expect(status.tasks).toBe(0);
+  });
+});
+
+
+describe('运行时并发设置（任务界面「同时下载」）', () => {
+  it('PUT 设置写盘并立即生效：并发数反映在状态接口；越界夹到 1-4；重启后从文件恢复', async () => {
+    // 环境变量是 1，改成 2
+    const r = await service.updateLibrarySettings({ concurrency: 2 });
+    expect(r.concurrency).toBe(2);
+    expect((await service.getLibraryStatus()).concurrency).toBe(2);
+    // 落盘文件存在
+    const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-settings.json'), 'utf8'));
+    expect(onDisk.concurrency).toBe(2);
+
+    // 越界值夹到 1-4
+    expect((await service.updateLibrarySettings({ concurrency: 99 })).concurrency).toBe(4);
+    expect((await service.updateLibrarySettings({ concurrency: 0 })).concurrency).toBe(1);
+
+    // 改成 3 后模拟进程重启：从 library-settings.json 恢复，而不是回退环境变量 1
+    await service.updateLibrarySettings({ concurrency: 3 });
+    const g = globalThis as unknown as Record<string, unknown>;
+    delete g['__libretv_library_state__'];
+    delete g['__libretv_library_settings__'];
+    const status = await service.getLibraryStatus();
+    expect(status.concurrency).toBe(3);
+  });
+
+  it('并发设置让多个 waiting 任务同时进入运行（并发 2 时 running 变为 2）', async () => {
+    // 下载器挂起直到被 abort：任务停在 downloading，便于观察 running 数量
+    downloadControl.impl = async (opts) =>
+      new Promise((_resolve, reject) => {
+        if (opts.signal?.aborted) {
+          reject(new Error('任务已取消'));
+          return;
+        }
+        opts.signal?.addEventListener('abort', () => reject(new Error('任务已取消')), { once: true });
+      });
+    await service.updateLibrarySettings({ concurrency: 2 });
+    await service.createLibraryTask({ kind: 'movie', title: '并发A', url: 'https://cdn.example.com/a.m3u8' });
+    await service.createLibraryTask({ kind: 'movie', title: '并发B', url: 'https://cdn.example.com/b.m3u8' });
+    await service.createLibraryTask({ kind: 'movie', title: '并发C', url: 'https://cdn.example.com/c.m3u8' });
+    await waitFor(async () => (await service.getLibraryStatus()).running === 2);
+    const tasks = await service.listLibraryTasks();
+    expect(tasks.filter((t) => t.status === 'downloading')).toHaveLength(2);
+    expect(tasks.filter((t) => t.status === 'waiting')).toHaveLength(1);
+    // 运行中的任务 id 都能被取消（清理）
+    for (const t of tasks) await service.cancelLibraryTask(t.id);
+    await waitFor(async () => (await service.getLibraryStatus()).running === 0);
+  });
+
+  it('非法参数被拒绝', async () => {
+    await expect(service.updateLibrarySettings({ concurrency: 'abc' })).rejects.toThrow(/concurrency/);
+    await expect(service.updateLibrarySettings(null)).rejects.toThrow(/JSON/);
   });
 });

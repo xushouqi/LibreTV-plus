@@ -122,6 +122,10 @@ export interface CreateLibraryBatchRequest {
 /** 单次批量入库的集数上限（与任务列表 200 条上限保持一致，避免一次入队把队列挤爆） */
 export const MAX_LIBRARY_BATCH_EPISODES = 200;
 
+/** 并发数范围（与安卓缓存下载页的 1-4 档位保持一致；8GB 内存 NAS 上再多会互相抢资源） */
+export const MIN_LIBRARY_CONCURRENCY = 1;
+export const MAX_LIBRARY_CONCURRENCY = 4;
+
 export interface LibraryStatusResponse {
   configured: boolean;
   enabled: boolean;
@@ -133,7 +137,10 @@ export interface LibraryStatusResponse {
     minFreeGb: number;
     ok: boolean;
   };
+  /** 当前生效的并发数（1-4，运行时可在任务界面调整） */
   concurrency: number;
+  /** 当前正在执行的任务数（界面显示「进行中 N」） */
+  running: number;
   tasks: number;
   jellyfin: {
     configured: boolean;
@@ -141,4 +148,56 @@ export interface LibraryStatusResponse {
     ok?: boolean;
     error?: string;
   };
+}
+
+/** 运行时设置（持久化在 <LIBRARY_DATA_DIR>/library-settings.json） */
+export interface LibrarySettings {
+  /** 并发下载数 1-4；未写入文件时沿用 LIBRARY_CONCURRENCY 环境变量 */
+  concurrency?: number;
+}
+
+/**
+ * 订阅追更：订阅一部剧集后，当前已有的集与之后上游新增的集都会自动入库。
+ *
+ * 后台每小时刷新一次：重新拉上游详情，比对已入队/已入库的集号，
+ * 只把新出现的集批量加进任务队列。
+ */
+export interface LibrarySubscription {
+  id: string;
+  kind: Exclude<LibraryKind, 'movie'>;
+  /** 片名（入库目录/NFO 用，与任务 title 一致） */
+  title: string;
+  year?: string;
+  season: number;
+  /** 订阅时的上游详情定位：源配置 + 采集站影片 ID */
+  source: { key: string; name: string; url: string; detail?: string };
+  vodId: string;
+  meta: LibrarySourceMeta;
+  /** 已入队（当前集 + 后续新增）的集号，升序；去重用 */
+  episodes: number[];
+  /** 上游最近一次返回的总集数（界面展示与上限判断） */
+  totalEpisodes: number;
+  /** 最近一次检查上游的时间（毫秒）；0 表示还没查过 */
+  lastCheckedAt: number;
+  /** 最近一次检查的错误（成功后清空）；不影响其它订阅 */
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 创建订阅请求体：带当前详情页已经拉到的全集地址，服务端负责把当前集入队 */
+export interface CreateLibrarySubscriptionRequest {
+  kind: Exclude<LibraryKind, 'movie'>;
+  title: string;
+  year?: string;
+  season?: number;
+  source: { key: string; name: string; url: string; detail?: string };
+  vodId: string;
+  /** 当前上游详情里的全集地址（按集号 1..N 顺序） */
+  episodes: Array<{ episode: number; url: string; episodeTitle?: string }>;
+  meta?: LibrarySourceMeta;
+}
+
+export interface LibrarySubscriptionsResponse {
+  subscriptions: LibrarySubscription[];
 }

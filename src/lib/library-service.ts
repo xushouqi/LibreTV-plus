@@ -5,13 +5,16 @@ import {
   getDiskFree,
   getLibraryConfig,
   isLibraryEnabled,
+  loadLibrarySettings,
   resolveInsideRoot,
+  setRuntimeConcurrency,
 } from './library-config';
 import { buildLibraryPaths, sanitizeName } from './library-naming';
 import { buildEpisodeNfo, buildMovieNfo, buildTvShowNfo } from './library-nfo';
 import { downloadToFile, type ServerDownloadProgress } from './library-downloader';
 import { notifyJellyfinUpdate, testJellyfinConnection } from './jellyfin';
 import { fetchWithSafeRedirects } from './fetch-utils';
+import { ensureSubscriptionScheduler } from './library-subscriptions';
 import { MAX_LIBRARY_BATCH_EPISODES } from './library-types';
 import type {
   CreateLibraryBatchRequest,
@@ -102,6 +105,8 @@ export async function ensureLibraryLoaded(): Promise<void> {
   state.loaded = true;
   if (!isLibraryEnabled()) return;
   const cfg = getLibraryConfig();
+  // 运行时设置（并发数）先载入，覆盖 LIBRARY_CONCURRENCY 环境变量
+  await loadLibrarySettings(cfg.dataDir);
   state.tasks = await readTasksFile(cfg);
   let changed = false;
   for (const t of state.tasks) {
@@ -134,6 +139,8 @@ export async function ensureLibraryLoaded(): Promise<void> {
   // 过期分段缓存清理：失败任务保留缓存供续传，但长期不重试的旧缓存要回收，
   // 否则会一直占着 /media 空间（按缓存 mtime 判断，任务等待/下载中不动）
   await sweepStaleSegmentCaches(cfg, state.tasks, keep);
+  // 启动订阅追更的每小时定时刷新（模块加载即可调用；此处再确保一次）
+  void ensureSubscriptionScheduler();
   schedulePump();
 }
 
@@ -673,9 +680,10 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
 
 /** 状态接口数据：配置、磁盘水位、队列统计、Jellyfin 连通性 */
 export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Promise<import('./library-types').LibraryStatusResponse> {
-  const cfg = getLibraryConfig();
   const enabled = isLibraryEnabled();
+  // 先载入任务与运行时设置（并发数可能被任务界面改过，必须读文件里的值而不是环境变量）
   await ensureLibraryLoaded();
+  const cfg = getLibraryConfig();
   const disk = enabled ? await getDiskFree() : null;
   const minBytes = cfg.minFreeGb * 1024 ** 3;
   const jellyfinConfigured = Boolean(cfg.jellyfin.url && cfg.jellyfin.apiKey);
@@ -699,6 +707,7 @@ export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Prom
       ok: disk ? disk.freeBytes >= minBytes : true,
     },
     concurrency: cfg.concurrency,
+    running: getState().running.size,
     tasks: tasks.length,
     jellyfin: {
       configured: jellyfinConfigured,
@@ -707,4 +716,23 @@ export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Prom
       error: jellyfinError,
     },
   };
+}
+
+/**
+ * 修改运行时并发数（任务界面「同时下载」分段按钮）：写盘 + 立即生效。
+ *
+ * 调大：立刻按新上限补位调度等待中的任务；
+ * 调小：正在跑的任务不打断，等它们结束后按新上限继续（pump 每次都会读当前配置）。
+ */
+export async function updateLibrarySettings(body: unknown): Promise<{ concurrency: number; running: number }> {
+  if (!body || typeof body !== 'object') throw new Error('请求体必须是 JSON 对象');
+  const raw = (body as Record<string, unknown>).concurrency;
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) throw new Error('concurrency 必须是 1-4 的数字');
+  await ensureLibraryLoaded();
+  const concurrency = await setRuntimeConcurrency(n);
+  schedulePump();
+  const state = getState();
+  console.info(`[LibreTV] 入库并发数已调整为 ${concurrency}`);
+  return { concurrency, running: state.running.size };
 }

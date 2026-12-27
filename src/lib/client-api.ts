@@ -334,6 +334,48 @@ export const api = {
       { method: 'POST' }
     ),
 
+  /** 修改运行时入库设置（并发数 1-4）；写盘并立即按新并发调度排队任务 */
+  libraryUpdateSettings: (payload: { concurrency: number }) =>
+    request<{ concurrency: number; running: number; min: number; max: number }>('/api/library/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  /** 订阅追更列表 */
+  librarySubscriptions: () =>
+    request<{ subscriptions: import('./library-client').LibrarySubscription[] }>('/api/library/subscriptions'),
+
+  /** 创建订阅：当前集先入队，后续新集由后台每小时检查自动入库 */
+  libraryCreateSubscription: (payload: import('./library-client').LibrarySubscriptionRequest) =>
+    request<{
+      subscription: import('./library-client').LibrarySubscription;
+      created: { episodes: number[] };
+    }>('/api/library/subscriptions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  /** 取消订阅（只删订阅记录，已入队/已入库的内容不受影响） */
+  libraryRemoveSubscription: (id: string) =>
+    request<{ success: boolean }>(`/api/library/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  /** 立即检查单条订阅：拉上游最新集列表，新集入队 */
+  libraryCheckSubscription: (id: string) =>
+    request<{ subscription: import('./library-client').LibrarySubscription; added: number[] }>(
+      `/api/library/subscriptions/${encodeURIComponent(id)}/check`,
+      { method: 'POST' }
+    ),
+
+  /** 立即检查全部订阅 */
+  libraryCheckSubscriptions: () =>
+    request<{ checked: number; added: number; failed: number }>('/api/library/subscriptions/check', {
+      method: 'POST',
+    }),
+
   /** —— 服务端预置源（热更新，对所有访问者生效） —— */
 
   /** 读取服务端当前生效的源 + 存储位置与来源（热更新文件 / .env） */

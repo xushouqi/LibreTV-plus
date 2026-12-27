@@ -629,6 +629,8 @@ function WatchContent() {
         episodeCount={episodes.length}
         url={currentUrl}
         episodes={episodes}
+        source={source ?? undefined}
+        vodId={vodId || undefined}
         meta={{
           cover: detailQuery.data?.videoInfo?.cover,
           desc: detailQuery.data?.videoInfo?.desc,

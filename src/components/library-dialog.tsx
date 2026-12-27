@@ -38,6 +38,8 @@ export function LibraryDialog({
   episodes,
   defaultScope = 'current',
   meta,
+  source,
+  vodId,
   onSuccess,
 }: {
   open: boolean;
@@ -59,6 +61,9 @@ export function LibraryDialog({
   /** 默认入库范围：播放页默认 current（当前这一集），详情页默认 all（整部） */
   defaultScope?: 'current' | 'all';
   meta?: LibraryTaskRequest['meta'];
+  /** 当前点播源配置与采集站影片 ID：提供时才可勾选「订阅追更」 */
+  source?: { key: string; name: string; url: string; detail?: string };
+  vodId?: string;
   /** 提交成功后的额外回调（如详情弹窗借此收起自身，让入库任务抽屉不被遮挡） */
   onSuccess?: () => void;
 }) {
@@ -76,6 +81,7 @@ export function LibraryDialog({
   const [startEpisode, setStartEpisode] = useState(1);
   const [endEpisode, setEndEpisode] = useState(1);
   const [submitting, setSubmitting] = useState(false);
+  const [subscribed, setSubscribed] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
 
   // 焦点圈闭在弹窗内（打开本项目时详情弹窗已暂停自己的焦点陷阱，互不抢焦点）
@@ -106,6 +112,7 @@ export function LibraryDialog({
     setScope(defaultScope === 'all' && totalEpisodes > 1 ? 'all' : 'current');
     setStartEpisode(1);
     setEndEpisode(Math.max(1, totalEpisodes));
+    setSubscribed(false);
     setStatusError(null);
     let alive = true;
     void api
@@ -136,6 +143,10 @@ export function LibraryDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const canSubscribe = kind !== 'movie' && totalEpisodes > 1 && Boolean(source && vodId);
+  // 勾选订阅追更时强制按全集处理（当前集与后续新集都要入库）
+  const effectiveScope: 'current' | 'all' = canSubscribe && subscribed ? 'all' : scope;
+
   // 当前范围实际会提交的集（缺播放地址的集跳过，实时提示）
   const resolved = useMemo(() => {
     if (kind === 'movie') {
@@ -149,14 +160,14 @@ export function LibraryDialog({
       });
     }
     return resolveLibraryEpisodes({
-      mode: scope,
+      mode: effectiveScope,
       episode,
       startEpisode,
       endEpisode,
       episodeUrls,
       fallbackUrl: url,
     });
-  }, [kind, scope, episode, startEpisode, endEpisode, episodeUrls, url]);
+  }, [kind, effectiveScope, episode, startEpisode, endEpisode, episodeUrls, url]);
 
   if (!open) return null;
 
@@ -169,7 +180,7 @@ export function LibraryDialog({
         : null;
 
   const canPickScope = kind !== 'movie' && totalEpisodes > 1;
-  const useAllScope = canPickScope && scope === 'all';
+  const useAllScope = canPickScope && effectiveScope === 'all';
   const batchEpisodes = resolved.episodes;
   const batchRangeText =
     batchEpisodes.length === 0
@@ -183,6 +194,45 @@ export function LibraryDialog({
     if (submitting) return;
     if (!title.trim()) {
       toast('请填写片名', 'error');
+      return;
+    }
+
+    // 勾选「订阅追更」：当前全集入队 + 记下订阅（后台每小时检查新集）
+    if (canSubscribe && subscribed && source && vodId) {
+      if (batchEpisodes.length === 0) {
+        toast('当前没有可用的播放地址，无法订阅', 'error');
+        return;
+      }
+      if (batchEpisodes.length > MAX_LIBRARY_BATCH_EPISODES) {
+        toast(`单次最多订阅 ${MAX_LIBRARY_BATCH_EPISODES} 集`, 'error');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const res = await api.libraryCreateSubscription({
+          kind,
+          title: title.trim(),
+          year: year.trim() || undefined,
+          season,
+          source,
+          vodId,
+          episodes: batchEpisodes.map((e) => ({ episode: e.episode, url: e.url })),
+          meta,
+        });
+        const createdCount = res.created.episodes.length;
+        toast(
+          `已订阅《${title.trim()}》：当前入队 ${createdCount} 集，后续新集每小时自动入库`,
+          'success'
+        );
+        void queryClient.invalidateQueries({ queryKey: ['library-playable'] });
+        onClose();
+        onSuccess?.();
+        requestShowLibraryManager();
+      } catch (err) {
+        toast(err instanceof ApiError ? err.message : '创建订阅失败', 'error');
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
@@ -361,14 +411,17 @@ export function LibraryDialog({
                 <div className="flex gap-1.5">
                   <button
                     type="button"
-                    className={cn('btn btn-sm flex-1', scope === 'current' ? 'btn-primary' : 'btn-ghost')}
-                    onClick={() => setScope('current')}
+                    className={cn('btn btn-sm flex-1', effectiveScope === 'current' ? 'btn-primary' : 'btn-ghost')}
+                    onClick={() => {
+                      setScope('current');
+                      setSubscribed(false);
+                    }}
                   >
                     仅一集
                   </button>
                   <button
                     type="button"
-                    className={cn('btn btn-sm flex-1', scope === 'all' ? 'btn-primary' : 'btn-ghost')}
+                    className={cn('btn btn-sm flex-1', effectiveScope === 'all' ? 'btn-primary' : 'btn-ghost')}
                     onClick={() => setScope('all')}
                   >
                     全部集（共 {totalEpisodes} 集）
@@ -408,6 +461,23 @@ export function LibraryDialog({
               </div>
             )}
 
+            {canSubscribe && (
+              <label className="flex items-start gap-2 rounded-lg bg-chip/60 px-3 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-[var(--accent,#6366f1)]"
+                  checked={subscribed}
+                  onChange={(e) => {
+                    setSubscribed(e.target.checked);
+                    if (e.target.checked) setScope('all');
+                  }}
+                />
+                <span className="text-xs text-content leading-relaxed">
+                  订阅追更：把当前全部集入库，之后上游新增的集每小时自动追加入库
+                </span>
+              </label>
+            )}
+
             {useAllScope && (
               <div className="space-y-2">
                 <div className="grid grid-cols-2 gap-2">
@@ -442,7 +512,7 @@ export function LibraryDialog({
                 </div>
                 <p className="text-xs text-faint leading-relaxed">
                   {batchEpisodes.length > 0
-                    ? `将入库 ${batchRangeText}，共 ${batchEpisodes.length} 集（按集号顺序排队，同一时间只下载 1 集）。`
+                    ? `将入库 ${batchRangeText}，共 ${batchEpisodes.length} 集（按集号顺序排队，当前同时下载 ${status?.concurrency ?? 1} 集）。`
                     : '所选范围内没有可用的播放地址。'}
                   {resolved.skipped.length > 0 && (
                     <span className="text-amber-600 dark:text-amber-400">
@@ -482,7 +552,13 @@ export function LibraryDialog({
             onClick={() => void submit()}
             disabled={submitting || Boolean(blockingReason)}
           >
-            {submitting ? '提交中…' : useAllScope ? `入库 ${targetCount} 集` : '开始入库'}
+            {submitting
+              ? '提交中…'
+              : canSubscribe && subscribed
+                ? `订阅并入库 ${targetCount} 集`
+                : useAllScope
+                  ? `入库 ${targetCount} 集`
+                  : '开始入库'}
           </button>
         </div>
       </div>

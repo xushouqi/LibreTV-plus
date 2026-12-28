@@ -105,4 +105,22 @@ describe('GET /api/library/file', () => {
     const res = await GET(req(`?path=${encodeURIComponent(VIDEO_REL)}`));
     expect(res.status).toBe(503);
   });
+
+  //xu 20261228 投屏签名地址：未登录时凭 exp+sig 可读，篡改/过期/换路径一律 401
+  it('签名地址（未登录）：有效签名可读、Range 可用，过期或篡改 401', async () => {
+    const { buildSignedLibraryFileUrl } = await import('@/lib/library-sign'); //xu 20261228
+    process.env.PASSWORD = 'test-password'; //xu 20261228
+    guardResponse = Response.json({ error: '未登录' }, { status: 401 }); //xu 20261228 模拟未登录
+    const { url } = buildSignedLibraryFileUrl(VIDEO_REL, 600); //xu 20261228
+    const res = await GET(new Request(`http://localhost${url}`, { headers: { range: 'bytes=0-4' } })); //xu 20261228
+    expect(res.status).toBe(206); //xu 20261228
+    expect(await res.text()).toBe('01234'); //xu 20261228
+
+    const expired = buildSignedLibraryFileUrl(VIDEO_REL, 60, Date.now() - 120_000).url; //xu 20261228
+    expect((await GET(new Request(`http://localhost${expired}`))).status).toBe(401); //xu 20261228
+    expect((await GET(new Request(`http://localhost${url.replace(/sig=[0-9a-f]+/, 'sig=deadbeef')}`))).status).toBe(401); //xu 20261228
+    const otherPath = url.replace(/path=[^&]+/, `path=${encodeURIComponent('movies/别的片/别的片.mp4')}`); //xu 20261228
+    expect((await GET(new Request(`http://localhost${otherPath}`))).status).toBe(401); //xu 20261228
+    delete process.env.PASSWORD; //xu 20261228
+  });
 });

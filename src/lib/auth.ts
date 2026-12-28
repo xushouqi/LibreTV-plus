@@ -25,6 +25,16 @@ function getSecret(): string {
   return crypto.createHash('sha256').update(getPassword() + ':libretv::session-salt').digest('hex');
 }
 
+/**
+ * 供其它模块复用同一密钥体系做独立用途的签名（如媒体库投屏短链）。
+ * //xu 20261228 媒体库文件签名 URL 复用会话密钥，避免另配一份密钥
+ */
+export function getSigningSecret(): string {
+  if (process.env.PROXY_SECRET) return process.env.PROXY_SECRET;
+  if (!getPassword()) return '';
+  return crypto.createHash('sha256').update(getPassword() + ':libretv::session-salt').digest('hex');
+}
+
 function hmac(payload: string): string {
   return crypto.createHmac('sha256', getSecret()).update(payload).digest('hex');
 }

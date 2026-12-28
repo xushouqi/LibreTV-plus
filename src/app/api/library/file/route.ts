@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from '@/lib/library-config';
 import { isLibraryMediaPath, normalizeLibraryRelPath, parseByteRange } from '@/lib/library-file';
+import { verifyLibraryFileSignature } from '@/lib/library-sign'; //xu 20261228 支持短期签名地址（投屏）
 import { nodeToWebStream } from '@/lib/web-stream';
 
 export const runtime = 'nodejs';
@@ -19,11 +20,27 @@ export const dynamic = 'force-dynamic';
  * 不能复用 /api/proxy：那个路由只接受 http(s) 目标、SSRF 拦截内网地址且有 8s 总超时。
  */
 async function handleFile(req: Request, headOnly: boolean): Promise<Response> {
+  /**
+   * 鉴权：登录 Cookie 或短期签名二选一（2.25.22 / //xu 20261228 投屏）。
+   * DLNA 电视拿不到 App 的登录 Cookie，由 /api/library/sign 签发带 exp+sig 的地址；
+   * 无 Cookie 时校验签名（含有效期），不通过仍返回原 guarded 响应（401）。
+   */
   const guarded = guardRequest(req);
-  if (guarded) return guarded;
+  const url = new URL(req.url);
+  const queryPath = normalizeLibraryRelPath(url.searchParams.get('path')); //xu 20261228 先规范化再验签，防编码差异
+  if (guarded) {
+    //xu 20261228 未登录时尝试签名校验（relPath 与签名绑定，必须一致）
+    const signedOk = Boolean(queryPath) &&
+      verifyLibraryFileSignature(
+        queryPath as string,
+        url.searchParams.get('exp'),
+        url.searchParams.get('sig'),
+      );
+    if (!signedOk) return guarded;
+  }
   if (!isLibraryEnabled()) return jsonError('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）', 503);
 
-  const relPath = normalizeLibraryRelPath(new URL(req.url).searchParams.get('path'));
+  const relPath = queryPath;
   if (!relPath) return jsonError('缺少文件路径参数 path', 400);
 
   let absPath: string;

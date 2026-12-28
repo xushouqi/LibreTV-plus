@@ -8,6 +8,7 @@ import {
   libraryPosterContentType,
   normalizeLibraryRelPath,
 } from '@/lib/library-file';
+import { nodeToWebStream } from '@/lib/web-stream';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -60,35 +61,7 @@ async function handlePoster(req: Request, headOnly: boolean): Promise<Response> 
   if (headOnly) return new NextResponse(null, { status: 200, headers });
 
   const nodeStream = fs.createReadStream(absPath);
-  req.signal?.addEventListener('abort', () => nodeStream.destroy(), { once: true });
-  const webStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      nodeStream.on('data', (chunk) => {
-        try {
-          controller.enqueue(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-        } catch {
-          nodeStream.destroy();
-        }
-      });
-      nodeStream.on('end', () => {
-        try {
-          controller.close();
-        } catch {
-          /* 已关闭 */
-        }
-      });
-      nodeStream.on('error', (err) => {
-        try {
-          controller.error(err);
-        } catch {
-          /* 已关闭 */
-        }
-      });
-    },
-    cancel() {
-      nodeStream.destroy();
-    },
-  });
+  const webStream = nodeToWebStream(nodeStream, req.signal);
   return new NextResponse(webStream, { status: 200, headers });
 }
 

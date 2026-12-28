@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from '@/lib/library-config';
 import { isLibraryMediaPath, normalizeLibraryRelPath, parseByteRange } from '@/lib/library-file';
+import { nodeToWebStream } from '@/lib/web-stream';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -79,37 +80,11 @@ async function handleFile(req: Request, headOnly: boolean): Promise<Response> {
     return new NextResponse(null, { status, headers });
   }
 
+  // 必须走带背压的转换（nodeToWebStream）：<video> 用 bytes=0- 整集拉流时，
+  // 手写 on('data')→enqueue 无背压会把整集堆进内存，1GB+ 剧集直接把 768MB 容器打 OOM。
+  // highWaterMark 取默认 8KB~64KB 级别，让读取随浏览器消费速度推进。
   const nodeStream = fs.createReadStream(absPath, { start, end });
-  // 客户端提前断开（切集/关页）时释放文件句柄
-  req.signal?.addEventListener('abort', () => nodeStream.destroy(), { once: true });
-  const webStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      nodeStream.on('data', (chunk) => {
-        try {
-          controller.enqueue(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-        } catch {
-          nodeStream.destroy();
-        }
-      });
-      nodeStream.on('end', () => {
-        try {
-          controller.close();
-        } catch {
-          /* 已关闭 */
-        }
-      });
-      nodeStream.on('error', (err) => {
-        try {
-          controller.error(err);
-        } catch {
-          /* 已关闭 */
-        }
-      });
-    },
-    cancel() {
-      nodeStream.destroy();
-    },
-  });
+  const webStream = nodeToWebStream(nodeStream, req.signal);
 
   return new NextResponse(webStream, { status, headers });
 }

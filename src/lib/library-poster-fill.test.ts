@@ -9,20 +9,30 @@ const upstream = {
   searchOk: true,
   imageOk: true,
   doubanOk: false,
+  /** 自定义搜索行为（按 wd 传片名，返回列表或抛错）；为空时用默认逻辑 */
+  onSearch: null as null | ((title: string) => Array<Record<string, unknown>>),
+  /** 豆瓣请求的额外耗时（模拟网络延迟，供冷却到期重试用例使用） */
+  doubanDelayMs: 0,
 };
 
 vi.mock('./fetch-utils', () => ({
   fetchUpstream: vi.fn(async (url: string) => {
     upstream.calls.push(url);
     if (url.includes('douban')) {
+      if (upstream.doubanDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, upstream.doubanDelayMs));
+      }
       const q = decodeURIComponent(new URL(url).searchParams.get('q') || '');
       return upstream.doubanOk
         ? Response.json([{ title: q, img: 'https://img.test/douban.jpg', year: '2024', type: 'movie' }])
         : Response.json([]);
     }
+    const wd = decodeURIComponent(new URL(url).searchParams.get('wd') || '');
+    if (upstream.onSearch) {
+      return Response.json({ list: upstream.onSearch(wd) });
+    }
     if (!upstream.searchOk) throw new Error('connect timeout');
     // 片名取 wd 参数回填，保证任意片名都能搜到
-    const wd = decodeURIComponent(new URL(url).searchParams.get('wd') || '');
     return Response.json({
       list: [{ vod_id: '1', vod_name: wd, vod_pic: 'https://img.test/cover.jpg', vod_year: '2024' }],
     });
@@ -115,6 +125,8 @@ beforeEach(async () => {
   upstream.searchOk = true;
   upstream.imageOk = true;
   upstream.doubanOk = false;
+  upstream.onSearch = null;
+  upstream.doubanDelayMs = 0;
   const g = globalThis as unknown as Record<string, unknown>;
   delete g['__libretv_library_index__'];
   delete g['__libretv_library_poster_fill__'];
@@ -266,7 +278,7 @@ describe('library-poster-fill 端到端', () => {
     expect(again.failed).toBe(0);
   });
 
-  it('搜索失败记「未找到匹配的封面」，下载失败记「封面下载失败」', async () => {
+  it('搜索失败记「未找到匹配的封面」，下载失败记「封面下载失败：HTTP 500」', async () => {
     await write('movies/搜不到 (2024)/搜不到 (2024).mp4');
     await write('movies/下不动 (2024)/下不动 (2024).mp4');
     upstream.searchOk = false; // 点播源失败 + 豆瓣空 → 搜不到
@@ -276,17 +288,17 @@ describe('library-poster-fill 端到端', () => {
     expect(state.failed).toBe(2);
     expect(state.errors.map((e) => e.message)).toEqual(['未找到匹配的封面', '未找到匹配的封面']);
 
-    // 换成能搜到但下载失败
+    // 换成能搜到但下载失败：错误消息带具体原因，不再只有笼统的「封面下载失败」
     upstream.searchOk = true;
     upstream.imageOk = false;
     startLibraryPosterFill();
     await waitIdle();
     state = getLibraryPosterFillStatus();
     expect(state.failed).toBe(2);
-    expect(state.errors.every((e) => e.message === '封面下载失败')).toBe(true);
+    expect(state.errors.every((e) => e.message === '封面下载失败：HTTP 500')).toBe(true);
   });
 
-  it('源连续失败 3 次后本次熔断（后续条目不再请求该源），改走豆瓣兜底', async () => {
+  it('源连续失败 3 次后进入冷却（冷却期内不再请求该源），改走豆瓣兜底', async () => {
     for (const name of ['片一', '片二', '片三', '片四']) {
       await write(`movies/${name} (2024)/${name} (2024).mp4`);
     }
@@ -302,6 +314,33 @@ describe('library-poster-fill 端到端', () => {
     const state = getLibraryPosterFillStatus();
     expect(state.fixed).toBe(4);
     expect(state.failed).toBe(0);
+  });
+
+  it('源只是间歇性超时：冷却结束后会重试，后续片名不再被永久拉黑', async () => {
+    // 前 3 条让源失败触发冷却；第 4 条仍在冷却期内（走豆瓣），第 5 条冷却已到期 → 重新请求源并成功
+    for (const name of ['片一', '片二', '片三', '片四', '片五']) {
+      await write(`movies/${name} (2024)/${name} (2024).mp4`);
+    }
+    process.env.LIBRARY_POSTER_SOURCE_COOLDOWN_MS = '60';
+    upstream.doubanDelayMs = 200; // 每条豆瓣兜底耗时 200ms，第 5 条时冷却（60ms）早已到期
+    let calls = 0;
+    upstream.onSearch = (title) => {
+      calls += 1;
+      if (calls <= 3) throw new Error('connect timeout');
+      return [{ vod_id: '1', vod_name: title, vod_pic: 'https://img.test/recovered.jpg', vod_year: '2024' }];
+    };
+    try {
+      startLibraryPosterFill();
+      await waitIdle();
+    } finally {
+      delete process.env.LIBRARY_POSTER_SOURCE_COOLDOWN_MS;
+      upstream.onSearch = null;
+      upstream.doubanDelayMs = 0;
+    }
+    const state = getLibraryPosterFillStatus();
+    expect(calls).toBe(4); // 前 3 条失败触发冷却；第 4 条跳过冷却中的源；第 5 条冷却到期重试成功
+    expect(state.fixed).toBe(1);
+    expect(state.failed).toBe(4);
   });
 
   it('未启用媒体库（缺少 LIBRARY_ROOT）时拒绝启动；取消后返回非运行态', async () => {

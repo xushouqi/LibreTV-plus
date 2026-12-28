@@ -23,6 +23,7 @@ vi.mock('./fetch-utils', () => ({
 
 const {
   downloadPosterImage,
+  downloadPosterImageDetailed,
   pickBestSearchResult,
   pickDoubanSuggestCover,
   searchPosterCover,
@@ -84,6 +85,39 @@ describe('pickBestSearchResult', () => {
       title: '黑寡妇',
     });
     expect(withYear?.pic).toBe('https://img/y.jpg');
+  });
+
+  it('库内片名带副标题时可匹配源站的短名；源站多续作编号时须年份一致', () => {
+    // 库内「美国队长4：新世界秩序」→ 源站「美国队长4」
+    const short = pickBestSearchResult(
+      [item({ name: '美国队长4', pic: 'https://img/c4.jpg', year: '2025' })],
+      { title: '美国队长4：新世界秩序', kind: 'movie' }
+    );
+    expect(short?.pic).toBe('https://img/c4.jpg');
+    // 库内「无限传奇 23部合集」不应匹配到「无限传奇」（多出来的是续作编号/非副标题场景）
+    expect(
+      pickBestSearchResult([item({ name: '无限传奇', pic: 'https://img/x.jpg' })], {
+        title: '无限传奇 23部MCU电影1小时删减合集',
+      })
+    ).toBeNull();
+    // 源站带续作编号、年份一致才认：「复仇者联盟：终局之战」+2019 → 「复仇者联盟4：终局之战」
+    const sequel = pickBestSearchResult(
+      [item({ name: '复仇者联盟4：终局之战', pic: 'https://img/a4.jpg', year: '2019' })],
+      { title: '复仇者联盟：终局之战', year: '2019', kind: 'movie' }
+    );
+    expect(sequel?.pic).toBe('https://img/a4.jpg');
+    // 年份不一致时不认（无年份查询也不认）
+    expect(
+      pickBestSearchResult([item({ name: '复仇者联盟4：终局之战', pic: 'https://img/a4.jpg', year: '1999' })], {
+        title: '复仇者联盟：终局之战',
+        year: '2019',
+      })
+    ).toBeNull();
+    expect(
+      pickBestSearchResult([item({ name: '复仇者联盟4：终局之战', pic: 'https://img/a4.jpg', year: '2019' })], {
+        title: '复仇者联盟：终局之战',
+      })
+    ).toBeNull();
   });
 
   it('前缀命中优先于包含命中，年份一致与类型相符加分', () => {
@@ -261,5 +295,49 @@ describe('downloadPosterImage', () => {
 
     expect(await downloadPosterImage('not-a-url', dir)).toBeNull();
     expect(await fsp.readdir(dir)).toEqual([]);
+  });
+});
+
+describe('downloadPosterImageDetailed（失败原因可区分）', () => {
+  let dir = '';
+
+  beforeEach(async () => {
+    dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-poster-detail-'));
+  });
+
+  afterEach(async () => {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('成功时只返回文件名、无 error', async () => {
+    upstream.handler = async () => imageResponse(4096, 'image/jpeg');
+    const out = await downloadPosterImageDetailed('https://img.test/a.jpg', dir);
+    expect(out).toEqual({ fileName: 'poster.jpg' });
+  });
+
+  it('下载阶段失败：非 2xx / 非图片 / 过小 / 网络异常 各自带可读原因', async () => {
+    upstream.handler = async () => new Response('nope', { status: 404, headers: { 'content-type': 'image/jpeg' } });
+    expect((await downloadPosterImageDetailed('https://img.test/a.jpg', dir)).error).toBe('封面下载失败：HTTP 404');
+
+    upstream.handler = async () => imageResponse(2048, 'text/html');
+    expect((await downloadPosterImageDetailed('https://img.test/a.jpg', dir)).error).toContain('返回的不是图片');
+
+    upstream.handler = async () => imageResponse(100, 'image/jpeg');
+    expect((await downloadPosterImageDetailed('https://img.test/a.jpg', dir)).error).toContain('图片过小');
+
+    upstream.handler = async () => {
+      throw new Error('connect ECONNREFUSED');
+    };
+    expect((await downloadPosterImageDetailed('https://img.test/a.jpg', dir)).error).toContain('connect ECONNREFUSED');
+  });
+
+  it('写盘失败单独标为「封面写入失败」而不是「下载失败」（目标目录只读模拟 EACCES）', async () => {
+    upstream.handler = async () => imageResponse(4096, 'image/jpeg');
+    // 目标目录不存在 → 写入临时文件 ENOENT，应归类为写入失败
+    const missing = path.join(dir, 'not-exist-dir');
+    const out = await downloadPosterImageDetailed('https://img.test/a.jpg', missing);
+    expect(out.fileName).toBeNull();
+    expect(out.error).toContain('封面写入失败');
+    expect(out.error).toContain('目标目录不存在');
   });
 });

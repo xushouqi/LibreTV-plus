@@ -19,7 +19,7 @@ import { buildLibraryBrowse } from './library-browse';
 import { readNfoFile } from './library-nfo-read';
 import { isLibraryPosterFileName, isVideoStemPosterFileName } from './library-file';
 import {
-  downloadPosterImage,
+  downloadPosterImageDetailed,
   resolvePosterSources,
   searchPosterCover,
   type PosterQuery,
@@ -56,8 +56,19 @@ export interface LibraryPosterFillItem {
 }
 
 const GLOBAL_KEY = '__libretv_library_poster_fill__';
-/** 连续请求失败的源在本次任务内熔断（避免慢源拖慢每条） */
+/**
+ * 源熔断：连续失败达到阈值后冷却一段时间再重试。
+ * 不能「一次任务永久拉黑」——点播源会间歇性超时（实测 360/魔都 偶发 8s 超时），
+ * 拉黑一次就等于后面本来能命中的条目全部白白记成「未找到」。
+ * 冷却时长可用 LIBRARY_POSTER_SOURCE_COOLDOWN_MS 覆盖（测试用）。
+ */
 const SOURCE_FAILURE_LIMIT = 3;
+const DEFAULT_SOURCE_COOLDOWN_MS = 60_000;
+
+function sourceCooldownMs(): number {
+  const raw = Number(process.env.LIBRARY_POSTER_SOURCE_COOLDOWN_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_SOURCE_COOLDOWN_MS;
+}
 
 interface PosterFillHolder {
   state: LibraryPosterFillState;
@@ -207,9 +218,17 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
     console.info(`[LibreTV] 开始按片名补海报：共 ${targets.length} 个缺封面条目`);
 
     const sources: SourceConfig[] = resolvePosterSources();
-    // 源健康度：连续失败达到阈值的源本次熔断；一条源成功后清零
+    // 源健康度：连续失败达到阈值的源进入冷却，冷却结束自动恢复重试；成功一次清零计数
     const sourceFailures = new Map<string, number>();
-    const banned = new Set<string>();
+    const cooldownUntil = new Map<string, number>();
+    const cooldownExcluding = (now: number): Set<string> => {
+      const set = new Set<string>();
+      for (const [key, until] of cooldownUntil) {
+        if (now < until) set.add(key);
+        else cooldownUntil.delete(key);
+      }
+      return set;
+    };
 
     for (const target of targets) {
       if (signal?.aborted) break;
@@ -233,12 +252,20 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
         }
         const { coverUrl, failedSourceKeys } = await searchPosterCover(target.query, sources, {
           signal,
-          skipSourceKeys: banned,
+          skipSourceKeys: cooldownExcluding(Date.now()),
         });
         for (const key of failedSourceKeys) {
           const n = (sourceFailures.get(key) || 0) + 1;
           sourceFailures.set(key, n);
-          if (n >= SOURCE_FAILURE_LIMIT) banned.add(key);
+          if (n >= SOURCE_FAILURE_LIMIT) {
+            const cooldown = sourceCooldownMs();
+            cooldownUntil.set(key, Date.now() + cooldown);
+            sourceFailures.delete(key);
+            const name = sources.find((s) => s.key === key)?.name || key;
+            console.warn(
+              `[LibreTV] 补海报：点播源「${name}」连续失败 ${SOURCE_FAILURE_LIMIT} 次，冷却 ${Math.round(cooldown / 1000)} 秒后重试`
+            );
+          }
         }
         // 本次成功响应的源（未出现在 failedSourceKeys 里的）清零失败计数
         for (const s of sources) {
@@ -255,12 +282,13 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
         await fsp.mkdir(absDir, { recursive: true });
         // 目标文件名：普通目录写 poster.jpg/png；共享目录（合集/根目录散文件）写 <视频基名>-poster.<ext>
         const destName = target.stem ? `${target.stem}-poster.jpg` : undefined;
-        const saved = await downloadPosterImage(coverUrl, absDir, { signal, timeoutMs: 20000, fileName: destName });
-        if (!saved) {
+        const saved = await downloadPosterImageDetailed(coverUrl, absDir, { signal, timeoutMs: 20000, fileName: destName });
+        if (!saved.fileName) {
+          const reason = saved.error || '封面下载失败';
           state.failed += 1;
           state.done += 1;
-          state.errors.push({ path: resolvedDir, message: '封面下载失败' });
-          console.warn(`[LibreTV] 补海报下载失败：${resolvedDir}（${coverUrl}）`);
+          state.errors.push({ path: resolvedDir, message: reason });
+          console.warn(`[LibreTV] 补海报失败：${resolvedDir}：${reason}（${coverUrl}）`);
           continue;
         }
         state.fixed += 1;

@@ -67,6 +67,14 @@ function isSequelNumber(rest: string): boolean {
 }
 
 /**
+ * 去掉标题里紧跟片名的续作编号（如「复仇者联盟4终局之战」→「复仇者联盟终局之战」）：
+ * 仅去掉片名根之后的第一组数字，找不到可去数字时返回原串。
+ */
+function stripSequelNumber(normalized: string): string {
+  return normalized.replace(/^([^\d]+?)\d+/, '$1');
+}
+
+/**
  * 单个搜索结果与查询的匹配打分；返回 -1 表示不相关。
  *
  * 规则：
@@ -74,6 +82,9 @@ function isSequelNumber(rest: string): boolean {
  *   - 以查询名为前缀 → 70（如「黑寡妇（夺命黑寡妇）」）；
  *   - 包含查询名 → 50；
  *   - 查询名后紧邻续作编号（「钢铁侠」vs「钢铁侠3」）视为不同续作，不算前缀/包含命中；
+ *   - 查询名比源站片名长、且多出的是副标题（「美国队长4：新世界秩序」vs「美国队长4」）→ 60；
+ *   - 源站片名多一个续作编号、其余完全相同且年份一致（「复仇者联盟：终局之战」vs「复仇者联盟4：终局之战」）
+ *     → 90（必须年份一致，否则宁可不出图也不认错片子）；
  *   - 年份一致 +10，类型与条目类型相符 +5。
  */
 function scoreTitle(
@@ -85,6 +96,9 @@ function scoreTitle(
 ): number {
   const n = normalizeTitle(name || '');
   if (!n || !targetNormalized) return -1;
+  const y = (year || '').trim();
+  const qy = (query.year || '').trim();
+  const yearMatches = Boolean(qy && y && y === qy);
   let score: number;
   if (n === targetNormalized) {
     score = 100;
@@ -92,6 +106,15 @@ function scoreTitle(
     const rest = n.slice(targetNormalized.length);
     if (isSequelNumber(rest)) return -1;
     score = 70;
+  } else if (targetNormalized.startsWith(n) && n.length >= 2) {
+    // 库内片名比源站长：多出来的是副标题（「美国队长4：新世界秩序」→「美国队长4」），
+    // 若紧跟的是续作编号（「无限传奇 23部合集」→「无限传奇」）则不认
+    const rest = targetNormalized.slice(n.length);
+    if (isSequelNumber(rest)) return -1;
+    score = 60;
+  } else if (yearMatches && stripSequelNumber(n) !== n && stripSequelNumber(n) === targetNormalized) {
+    // 源站片名带续作编号（「雷神2：黑暗世界」）而库内没有，且年份一致才认
+    score = 90;
   } else {
     const idx = n.indexOf(targetNormalized);
     if (idx < 0) return -1;
@@ -99,8 +122,7 @@ function scoreTitle(
     if (isSequelNumber(rest)) return -1;
     score = 50;
   }
-  const y = (year || '').trim();
-  if (query.year && y && y === query.year.trim()) score += 10;
+  if (yearMatches) score += 10;
   if (typeHint) {
     const t = typeHint.toLowerCase();
     if (query.kind === 'movie' && /(电影|片)/.test(t)) score += 5;
@@ -248,16 +270,36 @@ function posterDownloadHeaders(isDouban: boolean): Record<string, string> {
   return headers;
 }
 
+/** 下载封面的详细结果：失败时带上可读原因，便于补海报任务记录到逐条错误里 */
+export interface PosterDownloadOutcome {
+  fileName: string | null;
+  /** 失败原因（中文）；成功时缺省 */
+  error?: string;
+}
+
+/** 把写入文件阶段的 errno 翻译成运维能直接看懂的中文原因 */
+function describeWriteError(err: unknown): string {
+  const e = err as NodeJS.ErrnoException;
+  const code = e?.code || '';
+  if (code === 'EACCES' || code === 'EPERM') return `目标目录不可写（权限不足，${code}）`;
+  if (code === 'ENOSPC') return '磁盘空间不足（ENOSPC）';
+  if (code === 'EROFS') return '目标目录只读（EROFS）';
+  if (code === 'ENOENT') return '目标目录不存在（ENOENT）';
+  const detail = [code, e?.message].filter(Boolean).join(' ');
+  return detail || '写入文件失败';
+}
+
 /**
  * 下载封面并写入条目目录（poster.jpg / poster.png，先写临时文件再原子 rename）。
- * 失败返回 null（不抛错）。
+ * 返回详细结果：下载阶段失败（网络/非 2xx/非图片/尺寸不符）给出原因；
+ * 写盘阶段失败（权限不足/磁盘满等）单独标注为「封面写入失败」，不再被吞成一句「下载失败」。
  */
-export async function downloadPosterImage(
+export async function downloadPosterImageDetailed(
   coverUrl: string,
   dirAbs: string,
   opts: { signal?: AbortSignal; timeoutMs?: number; fileName?: string } = {}
-): Promise<{ fileName: string } | null> {
-  if (!coverUrl || !/^https?:\/\//i.test(coverUrl)) return null;
+): Promise<PosterDownloadOutcome> {
+  if (!coverUrl || !/^https?:\/\//i.test(coverUrl)) return { fileName: null, error: '封面地址无效' };
   try {
     const timeout = AbortSignal.timeout(opts.timeoutMs ?? POSTER_DOWNLOAD_TIMEOUT_MS);
     const merged = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
@@ -271,15 +313,20 @@ export async function downloadPosterImage(
     );
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      return null;
+      return { fileName: null, error: `封面下载失败：HTTP ${res.status}` };
     }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (ct && !ct.startsWith('image/')) {
       await res.body?.cancel().catch(() => {});
-      return null;
+      return { fileName: null, error: `封面下载失败：返回的不是图片（${ct}）` };
     }
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < POSTER_MIN_BYTES || buf.length > POSTER_MAX_BYTES) return null;
+    if (buf.length < POSTER_MIN_BYTES) {
+      return { fileName: null, error: `封面下载失败：图片过小（${buf.length} 字节）` };
+    }
+    if (buf.length > POSTER_MAX_BYTES) {
+      return { fileName: null, error: `封面下载失败：图片过大（${buf.length} 字节）` };
+    }
     const defaultName = ct.includes('png') ? 'poster.png' : 'poster.jpg';
     // 指定文件名时按目标扩展名纠正（如 <视频基名>-poster.jpg），保证 Content-Type 与扩展名一致
     const baseName =
@@ -292,10 +339,30 @@ export async function downloadPosterImage(
     const fileName = `${baseName}${ext}`;
     const dest = path.join(dirAbs, fileName);
     const tmp = path.join(dirAbs, `.${path.basename(dest)}.tmp`);
-    await fsp.writeFile(tmp, buf);
-    await fsp.rename(tmp, dest);
+    try {
+      await fsp.writeFile(tmp, buf);
+      await fsp.rename(tmp, dest);
+    } catch (writeErr) {
+      await fsp.unlink(tmp).catch(() => {});
+      return { fileName: null, error: `封面写入失败：${describeWriteError(writeErr)}` };
+    }
     return { fileName };
-  } catch {
-    return null;
+  } catch (err) {
+    // 网络错误 / 超时 / 重定向被拒 / SSRF 拦截等
+    const detail = err instanceof Error ? err.message : String(err);
+    return { fileName: null, error: `封面下载失败：${detail || '网络请求异常'}` };
   }
+}
+
+/**
+ * 下载封面并写入条目目录（poster.jpg / poster.png，先写临时文件再原子 rename）。
+ * 失败返回 null（不抛错）；只需区分成功/失败时用它，需要失败原因用 downloadPosterImageDetailed。
+ */
+export async function downloadPosterImage(
+  coverUrl: string,
+  dirAbs: string,
+  opts: { signal?: AbortSignal; timeoutMs?: number; fileName?: string } = {}
+): Promise<{ fileName: string } | null> {
+  const out = await downloadPosterImageDetailed(coverUrl, dirAbs, opts);
+  return out.fileName ? { fileName: out.fileName } : null;
 }

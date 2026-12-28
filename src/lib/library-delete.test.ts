@@ -137,7 +137,8 @@ describe('媒体库删除 · 剧集/综艺', () => {
       ],
     });
     expect((await subs.listSubscriptions()).length).toBe(1);
-    jellyfinCalls.length = 0; // 清掉入库完成时的 Created 通知，只看删除通知
+    // 注意：入库完成时每集还会异步发一条 Created 通知（任务先标 completed 落盘，通知后发），
+    // 可能晚于这里到达，因此不靠「清空记录」，而是后面按 Deleted 类型筛选出删除通知
 
     const r = await libraryDelete.deleteLibraryMedia({ scope: 'item', outputPath: showRel(name, 1) });
     expect(r.itemRemoved).toBe(true);
@@ -151,8 +152,11 @@ describe('媒体库删除 · 剧集/综艺', () => {
     // 索引缓存已失效：重新扫描为空
     expect(await indexLib.getLibraryIndex()).toHaveLength(0);
     // Jellyfin 通知：删除类型，路径为容器内绝对路径（含剧目录与两集视频）
-    expect(jellyfinCalls).toHaveLength(1);
-    const updates = jellyfinCalls[0];
+    const deletedCalls = jellyfinCalls.filter(
+      (ups) => ups.length > 0 && ups.every((u) => u.updateType === 'Deleted')
+    );
+    expect(deletedCalls).toHaveLength(1);
+    const updates = deletedCalls[0];
     expect(updates.every((u) => u.updateType === 'Deleted')).toBe(true);
     const paths = updates.map((u) => u.path);
     expect(paths).toContain(`${root}/tv/${name}`);

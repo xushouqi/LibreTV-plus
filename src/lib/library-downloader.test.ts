@@ -342,7 +342,8 @@ describe('downloadToFile · HLS', () => {
     expect((await fsp.readFile(out)).length).toBe(20 * 4);
     expect((await fsp.readdir(`${out}.segs`)).filter((f) => f.endsWith('.seg'))).toHaveLength(20);
     await fsp.rm(dir, { recursive: true, force: true });
-  });
+    // 本用例含一次真实 1s 分片超时 + 重试等待，并行跑全量时接近默认 5s 上限，放宽超时避免偶发失败
+  }, 20000);
 
   it('响应不是 m3u8 也不是视频（例如错误页 HTML）时报错', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lib-dl-'));

@@ -53,7 +53,7 @@ function formatEpisodeRanges(episodes: number[]): string {
 
 /**
  * 入库任务抽屉：列出服务端入库任务（动画式进度），支持取消/重试/删除记录；
- * 顶部是「同时下载」并发档位下拉选择（1-4 档位），
+ * 顶部是「同时下载」并发档位下拉选择（1-10 档位），
  * 其下是订阅追更列表（每小时检查上游新集并自动入库）。
  * 数据来自服务端 /api/library/tasks、/api/library/status、/api/library/subscriptions。
  */
@@ -289,7 +289,7 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
           当前同时下载 {currentConcurrency} 个任务，其余排队。
         </p>
 
-        {/* 并发数设置卡片：下拉选择同时下载数（1-4 档位）。
+        {/* 并发数设置卡片：下拉选择同时下载数（1-10 档位）。
             不能套 .card——.card 带 overflow-hidden，会把下拉浮层裁掉 */}
         <div className="rounded-lg bg-card border border-line p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-3">
@@ -306,7 +306,7 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
             />
           </div>
           <p className="text-xs text-faint leading-relaxed">
-            总带宽不变，调高只是让多集分摊——单集速度会变慢。批量入库多集时 2-3 更快下完；只下一集保持 1。
+            总带宽不变，调高只是让多集分摊——单集速度会变慢。批量入库多集时 2-3 更快下完；档位越高内存与源站压力越大，高并发建议不超过带宽与磁盘的承受范围；只下一集保持 1。
           </p>
         </div>
 

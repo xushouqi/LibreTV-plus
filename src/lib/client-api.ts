@@ -271,6 +271,14 @@ export const api = {
   libraryBrowse: (signal?: AbortSignal) =>
     request<import('./library-client').LibraryBrowseResponse>('/api/library/browse', { signal }),
 
+  /** 删除媒体库内容：scope=item 删整条（电影文件 / 整部剧目录），scope=episode 只删某一集 */
+  libraryDeleteMedia: (payload: import('./library-client').LibraryDeleteRequest) =>
+    request<import('./library-client').LibraryDeleteResponse>('/api/library/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   libraryCreateTask: (payload: import('./library-client').LibraryTaskRequest) =>
     request<{ task: import('./library-client').LibraryTask }>('/api/library/tasks', {
       method: 'POST',
@@ -338,7 +346,7 @@ export const api = {
       { method: 'POST' }
     ),
 
-  /** 修改运行时入库设置（并发数 1-4）；写盘并立即按新并发调度排队任务 */
+  /** 修改运行时入库设置（并发数 1-10）；写盘并立即按新并发调度排队任务 */
   libraryUpdateSettings: (payload: { concurrency: number }) =>
     request<{ concurrency: number; running: number; min: number; max: number }>('/api/library/settings', {
       method: 'PUT',

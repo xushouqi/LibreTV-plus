@@ -138,9 +138,9 @@ export interface CreateLibraryBatchRequest {
 /** 单次批量入库的集数上限（与任务列表 200 条上限保持一致，避免一次入队把队列挤爆） */
 export const MAX_LIBRARY_BATCH_EPISODES = 200;
 
-/** 并发数范围（与安卓缓存下载页的 1-4 档位保持一致；8GB 内存 NAS 上再多会互相抢资源） */
+/** 并发数范围（入库页「同时下载」最多 10 个任务；NAS 上过高会互相抢带宽与内存） */
 export const MIN_LIBRARY_CONCURRENCY = 1;
-export const MAX_LIBRARY_CONCURRENCY = 4;
+export const MAX_LIBRARY_CONCURRENCY = 10;
 
 export interface LibraryStatusResponse {
   configured: boolean;
@@ -153,7 +153,7 @@ export interface LibraryStatusResponse {
     minFreeGb: number;
     ok: boolean;
   };
-  /** 当前生效的并发数（1-4，运行时可在任务界面调整） */
+  /** 当前生效的并发数（1-10，运行时可在任务界面调整） */
   concurrency: number;
   /** 当前正在执行的任务数（界面显示「进行中 N」） */
   running: number;
@@ -168,7 +168,7 @@ export interface LibraryStatusResponse {
 
 /** 运行时设置（持久化在 <LIBRARY_DATA_DIR>/library-settings.json） */
 export interface LibrarySettings {
-  /** 并发下载数 1-4；未写入文件时沿用 LIBRARY_CONCURRENCY 环境变量 */
+  /** 并发下载数 1-10；未写入文件时沿用 LIBRARY_CONCURRENCY 环境变量 */
   concurrency?: number;
 }
 

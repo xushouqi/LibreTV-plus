@@ -487,6 +487,40 @@ export async function removeLibraryTask(id: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * 批量移除匹配的任务（媒体库删除条目时调用）：
+ * 运行中的任务先 abort 并等待收尾（避免删完文件后任务又把文件写回来），
+ * 再统一从队列移除并清理分段缓存。返回移除的任务数。
+ */
+export async function removeLibraryTasksWhere(predicate: (task: LibraryTask) => boolean): Promise<number> {
+  await ensureLibraryLoaded();
+  const state = getState();
+  const matched = state.tasks.filter(predicate);
+  if (!matched.length) return 0;
+  const ids = new Set(matched.map((t) => t.id));
+  const runningIds: string[] = [];
+  for (const t of matched) {
+    if (t.status === 'downloading' || t.status === 'processing') {
+      const ctrl = state.running.get(t.id);
+      if (ctrl) {
+        ctrl.abort();
+        runningIds.push(t.id);
+      }
+    }
+  }
+  // 等运行中的任务退出（runTask finally 会从 running 移除）；超时后仍继续清理记录
+  const deadline = Date.now() + 5000;
+  while (runningIds.some((id) => state.running.has(id)) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  for (let i = state.tasks.length - 1; i >= 0; i--) {
+    if (ids.has(state.tasks[i].id)) state.tasks.splice(i, 1);
+  }
+  for (const id of ids) await dropTaskCache(id);
+  await persistTasks();
+  return ids.size;
+}
+
 /** 触发队列调度（不阻塞调用方） */
 export function schedulePump(): void {
   void pump();
@@ -874,7 +908,7 @@ export async function updateLibrarySettings(body: unknown): Promise<{ concurrenc
   if (!body || typeof body !== 'object') throw new Error('请求体必须是 JSON 对象');
   const raw = (body as Record<string, unknown>).concurrency;
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  if (!Number.isFinite(n)) throw new Error('concurrency 必须是 1-4 的数字');
+  if (!Number.isFinite(n)) throw new Error('concurrency 必须是 1-10 的数字');
   await ensureLibraryLoaded();
   const concurrency = await setRuntimeConcurrency(n);
   schedulePump();

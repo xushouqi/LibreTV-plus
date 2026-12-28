@@ -87,9 +87,9 @@ export interface LibraryPosterFillState {
   errors: Array<{ path: string; message: string }>;
 }
 
-/** 并发数范围（与服务端 1-4 档位、安卓缓存下载页一致） */
+/** 并发数范围（入库页「同时下载」1-10，与服务端 library-types 保持一致） */
 export const MIN_LIBRARY_CONCURRENCY = 1;
-export const MAX_LIBRARY_CONCURRENCY = 4;
+export const MAX_LIBRARY_CONCURRENCY = 10;
 
 /** 订阅追更：订阅一部剧集/综艺，当前与后续新集自动入库（后台每小时检查） */
 export interface LibrarySubscription {
@@ -286,4 +286,25 @@ export interface LibraryBrowseResponse {
   enabled: boolean;
   items: LibraryBrowseItem[];
   scannedAt: number;
+}
+
+/** 媒体库删除请求：scope=item 删整条（电影 / 整部剧），scope=episode 只删某一集 */
+export interface LibraryDeleteRequest {
+  scope: 'item' | 'episode';
+  /** 媒体库相对路径（browse 返回的 episodes[].outputPath） */
+  outputPath: string;
+}
+
+/** POST /api/library/delete 响应 */
+export interface LibraryDeleteResponse {
+  success: boolean;
+  scope: 'item' | 'episode';
+  deletedVideoPaths: string[];
+  deletedFiles: number;
+  freedBytes: number;
+  removedTasks: number;
+  removedSubscriptions: number;
+  /** 删除后该条目是否已整体不在媒体库（单集删除后仍有其它集时为 false） */
+  itemRemoved: boolean;
+  jellyfin?: { ok: boolean; error?: string };
 }

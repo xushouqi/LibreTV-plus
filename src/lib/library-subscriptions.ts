@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { getLibraryConfig, isLibraryEnabled } from './library-config';
 import { fetchCmsDetail } from './cms-detail';
 import { baseNameOfShowDir, getLibraryIndex } from './library-index';
-import { sanitizeName } from './library-naming';
+import { buildLibraryPaths, sanitizeName } from './library-naming';
 import { MAX_LIBRARY_BATCH_EPISODES } from './library-types';
 import type {
   CreateLibrarySubscriptionRequest,
@@ -297,6 +297,37 @@ export async function removeSubscription(id: string): Promise<boolean> {
   await persistSubscriptions();
   console.info(`[LibreTV] 已取消订阅《${removed.title}》第 ${removed.season} 季`);
   return true;
+}
+
+/**
+ * 媒体库整剧删除时调用：取消与「类型 + 剧名目录」匹配的订阅（避免后续新集又自动下回来）。
+ * 匹配按入库命名规范算出的剧名目录比对（去重后忽略大小写），返回取消的订阅数。
+ */
+export async function removeSubscriptionsForShow(kind: LibraryKind, showName: string): Promise<number> {
+  await ensureSubscriptionsLoaded();
+  const state = getState();
+  const target = showName.trim().toLowerCase();
+  if (!target) return 0;
+  const removed: LibrarySubscription[] = [];
+  for (let i = state.subscriptions.length - 1; i >= 0; i--) {
+    const s = state.subscriptions[i];
+    if (s.kind !== kind) continue;
+    let dirName = '';
+    try {
+      dirName = buildLibraryPaths({ kind: s.kind, title: s.title, year: s.year, season: s.season }).showName;
+    } catch {
+      dirName = '';
+    }
+    if (dirName.trim().toLowerCase() !== target) continue;
+    removed.push(s);
+    state.subscriptions.splice(i, 1);
+  }
+  if (removed.length === 0) return 0;
+  await persistSubscriptions();
+  for (const s of removed) {
+    console.info(`[LibreTV] 媒体库整剧删除，已取消订阅《${s.title}》第 ${s.season} 季`);
+  }
+  return removed.length;
 }
 
 /** 单条订阅检查：拉上游最新集列表 → 对比已处理集 → 新集批量入队 */

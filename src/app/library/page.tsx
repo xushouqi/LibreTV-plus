@@ -8,10 +8,11 @@ import { SiteFooter } from '@/components/site-footer';
 import { Icon } from '@/components/icon';
 import { SmartImage } from '@/components/smart-image';
 import { Drawer } from '@/components/drawer';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 import { EmptyState, ErrorState, LoadingState } from '@/components/states';
 import { useToast } from '@/components/toast';
 import { useAuth } from '@/components/auth';
-import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
+import { api, ApiError, STATUS_QUERY_KEY } from '@/lib/client-api';
 import { useAppStore } from '@/lib/store';
 import { LIBRARY_KIND_LABEL, type LibraryBrowseItem } from '@/lib/library-client';
 import {
@@ -48,6 +49,17 @@ export default function LibraryPage() {
   const [openItemId, setOpenItemId] = useState<string | null>(null);
   /** 海报加载失败的条目 id 集合（回退占位） */
   const [failedPoster, setFailedPoster] = useState<Set<string>>(new Set());
+  /** 待确认的删除操作（整条 / 单集）；null 表示无 */
+  const [deleteTarget, setDeleteTarget] = useState<{
+    scope: 'item' | 'episode';
+    outputPath: string;
+    title: string;
+    /** 提示用的对象名（《片名》 / 《片名》第 N 集） */
+    name: string;
+    message: string;
+    itemId?: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const statusQuery = useQuery({
     queryKey: STATUS_QUERY_KEY,
@@ -103,6 +115,68 @@ export default function LibraryPage() {
       return;
     }
     setOpenItemId(item.id);
+  };
+
+  /** 删除整条（电影文件 / 整部剧目录）前确认 */
+  const askDeleteItem = (item: LibraryBrowseItem) => {
+    const first = item.episodes[0];
+    if (!first) {
+      toast('该条目没有可删除的视频文件', 'error');
+      return;
+    }
+    const sizeLabel = formatLibrarySize(item.size);
+    const message =
+      item.kind === 'movie'
+        ? `将永久删除《${item.title}》的视频文件${sizeLabel ? `（约 ${sizeLabel}）` : ''}及关联的 NFO / 海报，同时清理对应的入库任务记录，并从 Jellyfin 移除。此操作不可恢复。`
+        : `将永久删除《${item.title}》整个媒体库目录（共 ${item.episodes.length} 集${sizeLabel ? `，约 ${sizeLabel}` : ''}）及关联元数据，同时清理该剧的入库任务记录并取消匹配的订阅追踪（追更），并从 Jellyfin 移除。此操作不可恢复。`;
+    setDeleteTarget({
+      scope: 'item',
+      outputPath: first.outputPath,
+      title: `删除《${item.title}》？`,
+      name: `《${item.title}》`,
+      message,
+      itemId: item.id,
+    });
+  };
+
+  /** 删除单集前确认 */
+  const askDeleteEpisode = (item: LibraryBrowseItem, ep: LibraryBrowseItem['episodes'][number]) => {
+    const sizeLabel = formatLibrarySize(ep.size);
+    setDeleteTarget({
+      scope: 'episode',
+      outputPath: ep.outputPath,
+      title: `删除《${item.title}》第 ${ep.episode} 集？`,
+      name: `《${item.title}》第 ${ep.episode} 集`,
+      message: `将永久删除第 ${ep.episode} 集的文件${sizeLabel ? `（约 ${sizeLabel}）` : ''}及同名的 NFO / 字幕文件；若这是最后一集，整部剧的目录与元数据也会一并清理。此操作不可恢复。`,
+      itemId: item.id,
+    });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    try {
+      const res = await api.libraryDeleteMedia({ scope: deleteTarget.scope, outputPath: deleteTarget.outputPath });
+      const freed = res.freedBytes > 0 ? formatLibrarySize(res.freedBytes) : '';
+      const extra = [
+        freed ? `释放 ${freed}` : '',
+        res.removedSubscriptions > 0 ? `取消订阅 ${res.removedSubscriptions} 个` : '',
+        res.jellyfin && !res.jellyfin.ok ? `Jellyfin 通知失败：${res.jellyfin.error || '未知错误'}` : '',
+      ]
+        .filter(Boolean)
+        .join('，');
+      toast(`已删除${deleteTarget.name}${extra ? `（${extra}）` : ''}`, res.jellyfin && !res.jellyfin.ok ? 'info' : 'success');
+      // 整条被删（或单集删掉后整剧已空）：关掉抽屉
+      if (deleteTarget.itemId && (deleteTarget.scope === 'item' || res.itemRemoved)) {
+        setOpenItemId((prev) => (prev === deleteTarget.itemId ? null : prev));
+      }
+      setDeleteTarget(null);
+      await browseQuery.refetch();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '删除失败', 'error');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   if (!verified) {
@@ -232,6 +306,7 @@ export default function LibraryPage() {
                 posterFailed={failedPoster.has(item.id)}
                 onPosterFail={() => setFailedPoster((prev) => new Set(prev).add(item.id))}
                 onClick={() => onItemClick(item)}
+                onDelete={() => askDeleteItem(item)}
                 imageProxyMode={imageProxyMode}
                 customImageProxy={customImageProxy}
               />
@@ -257,29 +332,68 @@ export default function LibraryPage() {
               customImageProxy={customImageProxy}
             />
             <div>
-              <h3 className="text-sm font-semibold text-content mb-2">
-                选集（共 {openItem.episodes.length} 集）
-              </h3>
-              <div className="grid grid-cols-5 sm:grid-cols-8 gap-1.5 max-h-[45vh] overflow-y-auto scrollbar-thin pr-1">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <h3 className="text-sm font-semibold text-content">
+                  选集（共 {openItem.episodes.length} 集）
+                </h3>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost text-danger hover:bg-danger/10"
+                  onClick={() => askDeleteItem(openItem)}
+                  title="删除整部（含目录内全部剧集与元数据）"
+                >
+                  <Icon name="trash" className="w-3.5 h-3.5" />
+                  删除整部
+                </button>
+              </div>
+              <div className="grid grid-cols-5 sm:grid-cols-8 gap-2 max-h-[45vh] overflow-y-auto scrollbar-thin pr-1">
                 {openItem.episodes.map((ep, i) => (
-                  <button
-                    key={`${ep.season}-${ep.episode}`}
-                    className="btn btn-sm !px-1 btn-ghost"
-                    title={
-                      ep.title
-                        ? `第 ${ep.episode} 集 · ${ep.title}${ep.durationSeconds ? ` · ${formatEpisodeDuration(ep.durationSeconds)}` : ''}`
-                        : `第 ${ep.episode} 集`
-                    }
-                    onClick={() => playEpisode(openItem, i)}
-                  >
-                    {ep.episode}
-                  </button>
+                  <div key={`${ep.season}-${ep.episode}`} className="relative group/ep">
+                    <button
+                      type="button"
+                      className="btn btn-sm !px-1 btn-ghost w-full"
+                      title={
+                        ep.title
+                          ? `第 ${ep.episode} 集 · ${ep.title}${ep.durationSeconds ? ` · ${formatEpisodeDuration(ep.durationSeconds)}` : ''}`
+                          : `第 ${ep.episode} 集`
+                      }
+                      onClick={() => playEpisode(openItem, i)}
+                    >
+                      {ep.episode}
+                    </button>
+                    <button
+                      type="button"
+                      className="absolute -right-1 -top-1 z-10 rounded-full bg-danger p-0.5 text-white shadow transition-opacity opacity-100 sm:opacity-0 sm:group-hover/ep:opacity-100 focus-visible:opacity-100"
+                      onClick={() => askDeleteEpisode(openItem, ep)}
+                      title={`删除第 ${ep.episode} 集`}
+                      aria-label={`删除第 ${ep.episode} 集`}
+                    >
+                      <Icon name="close" className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
                 ))}
               </div>
+              <p className="text-[11px] text-faint mt-2">
+                鼠标悬停集号可单独删除该集（触屏下直接显示删除按钮）。
+              </p>
             </div>
           </div>
         )}
       </Drawer>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={deleteTarget?.title ?? ''}
+        message={deleteTarget?.message}
+        confirmLabel={deleting ? '删除中…' : '删除'}
+        danger
+        onConfirm={() => {
+          if (!deleting) void confirmDelete();
+        }}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+      />
       <SiteFooter />
     </div>
   );
@@ -290,6 +404,7 @@ function LibraryCard({
   posterFailed,
   onPosterFail,
   onClick,
+  onDelete,
   imageProxyMode,
   customImageProxy,
 }: {
@@ -297,6 +412,7 @@ function LibraryCard({
   posterFailed: boolean;
   onPosterFail: () => void;
   onClick: () => void;
+  onDelete: () => void;
   imageProxyMode: 'direct' | 'proxy' | 'custom';
   customImageProxy: string;
 }) {
@@ -306,52 +422,66 @@ function LibraryCard({
       ? item.year
       : `全 ${item.episodes.length} 集${item.episodes.length > 0 ? ` · ${describeEpisodeNumbers(item.episodes.map((e) => e.episode))}` : ''}`;
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="group text-left rounded-lg overflow-hidden bg-surface-raised border border-line hover:border-accent/60 transition-colors"
-      title={item.title}
-    >
-      <div className="relative aspect-[2/3] bg-chip overflow-hidden">
-        {item.posterUrl && !posterFailed ? (
-          isLibraryLocalPosterUrl(item.posterUrl) ? (
-            // 本地媒体库封面走鉴权路由，不能被图片代理包一层
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={item.posterUrl}
-              alt={item.title}
-              loading="lazy"
-              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
-              onError={onPosterFail}
-            />
+    <div className="group relative rounded-lg overflow-hidden bg-surface-raised border border-line hover:border-accent/60 transition-colors">
+      <button
+        type="button"
+        onClick={onClick}
+        className="block w-full text-left"
+        title={item.title}
+      >
+        <div className="relative aspect-[2/3] bg-chip overflow-hidden">
+          {item.posterUrl && !posterFailed ? (
+            isLibraryLocalPosterUrl(item.posterUrl) ? (
+              // 本地媒体库封面走鉴权路由，不能被图片代理包一层
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={item.posterUrl}
+                alt={item.title}
+                loading="lazy"
+                className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
+                onError={onPosterFail}
+              />
+            ) : (
+              <SmartImage
+                url={item.posterUrl}
+                mode={imageProxyMode}
+                customProxy={customImageProxy}
+                alt={item.title}
+                className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
+                onExhausted={onPosterFail}
+              />
+            )
           ) : (
-            <SmartImage
-              url={item.posterUrl}
-              mode={imageProxyMode}
-              customProxy={customImageProxy}
-              alt={item.title}
-              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
-              onExhausted={onPosterFail}
-            />
-          )
-        ) : (
-          <PosterPlaceholder item={item} />
-        )}
-        <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
-          {LIBRARY_KIND_LABEL[item.kind]}
-        </span>
-        {item.kind !== 'movie' && (
-          <span className="absolute right-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
-            {item.episodes.length} 集
+            <PosterPlaceholder item={item} />
+          )}
+          <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
+            {LIBRARY_KIND_LABEL[item.kind]}
           </span>
-        )}
-      </div>
-      <div className="p-2 space-y-0.5">
-        <p className="text-sm text-content font-medium truncate">{item.title}</p>
-        <p className="text-[11px] text-faint truncate">{episodeSummary}</p>
-        {sizeLabel && <p className="text-[11px] text-faint truncate">{sizeLabel}</p>}
-      </div>
-    </button>
+          {item.kind !== 'movie' && (
+            <span className="absolute left-1.5 top-8 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
+              {item.episodes.length} 集
+            </span>
+          )}
+        </div>
+        <div className="p-2 space-y-0.5">
+          <p className="text-sm text-content font-medium truncate">{item.title}</p>
+          <p className="text-[11px] text-faint truncate">{episodeSummary}</p>
+          {sizeLabel && <p className="text-[11px] text-faint truncate">{sizeLabel}</p>}
+        </div>
+      </button>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onDelete();
+        }}
+        className="absolute right-1.5 top-1.5 z-10 rounded-md bg-black/65 p-1 text-white hover:bg-danger transition-colors"
+        title={item.kind === 'movie' ? `删除《${item.title}》` : `删除整部《${item.title}》`}
+        aria-label={item.kind === 'movie' ? `删除《${item.title}》` : `删除整部《${item.title}》`}
+      >
+        <Icon name="trash" className="w-3.5 h-3.5" />
+      </button>
+    </div>
   );
 }
 

@@ -18,7 +18,7 @@ function parseIntEnv(name: string, fallback: number, min = 0): number {
   return n;
 }
 
-/** 并发数夹到 [MIN_LIBRARY_CONCURRENCY, MAX_LIBRARY_CONCURRENCY]（1-4） */
+/** 并发数夹到 [MIN_LIBRARY_CONCURRENCY, MAX_LIBRARY_CONCURRENCY]（1-10） */
 export function clampConcurrency(n: number): number {
   return Math.min(Math.max(Math.floor(n), MIN_LIBRARY_CONCURRENCY), MAX_LIBRARY_CONCURRENCY);
 }
@@ -81,7 +81,7 @@ export function getRuntimeConcurrency(): number {
   return clampConcurrency(parseIntEnv('LIBRARY_CONCURRENCY', 1, 1));
 }
 
-/** 修改并发数：夹到 1-4、原子写盘、同步更新内存镜像；返回写入后的值 */
+/** 修改并发数：夹到 1-10、原子写盘、同步更新内存镜像；返回写入后的值 */
 export async function setRuntimeConcurrency(value: number): Promise<number> {
   const dir = (process.env.LIBRARY_DATA_DIR || '/data').trim().replace(/\/+$/, '');
   const cache = getSettingsCache();

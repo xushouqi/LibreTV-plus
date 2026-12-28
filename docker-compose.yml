@@ -47,7 +47,7 @@ services:
       # - LIBRARY_TMP_DIR=/media/.libretv-tmp
       # LIBRARY_DATA_DIR：任务队列持久化目录（JSON），默认 /data
       # - LIBRARY_DATA_DIR=/data
-      # LIBRARY_CONCURRENCY：同时下载的任务数（1-4，默认 1；NAS 低配建议 1）
+      # LIBRARY_CONCURRENCY：同时下载的任务数（1-10，默认 1；NAS 低配建议 1）
       # - LIBRARY_CONCURRENCY=1
       # LIBRARY_MIN_FREE_GB：剩余空间低于该值拒绝新任务（默认 50）
       # - LIBRARY_MIN_FREE_GB=50

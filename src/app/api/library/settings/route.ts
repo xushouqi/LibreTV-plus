@@ -19,7 +19,7 @@ export async function GET(req: Request) {
   });
 }
 
-/** 修改运行时设置：{ concurrency: 1..4 }；写盘并立即按新并发调度排队任务 */
+/** 修改运行时设置：{ concurrency: 1..10 }；写盘并立即按新并发调度排队任务 */
 export async function PUT(req: Request) {
   const guarded = guardRequest(req);
   if (guarded) return guarded;

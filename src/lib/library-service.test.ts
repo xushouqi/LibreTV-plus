@@ -600,7 +600,7 @@ describe('任务磁盘持久化与状态接口', () => {
 
 
 describe('运行时并发设置（任务界面「同时下载」）', () => {
-  it('PUT 设置写盘并立即生效：并发数反映在状态接口；越界夹到 1-4；重启后从文件恢复', async () => {
+  it('PUT 设置写盘并立即生效：并发数反映在状态接口；越界夹到 1-10；重启后从文件恢复', async () => {
     // 环境变量是 1，改成 2
     const r = await service.updateLibrarySettings({ concurrency: 2 });
     expect(r.concurrency).toBe(2);
@@ -609,8 +609,8 @@ describe('运行时并发设置（任务界面「同时下载」）', () => {
     const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-settings.json'), 'utf8'));
     expect(onDisk.concurrency).toBe(2);
 
-    // 越界值夹到 1-4
-    expect((await service.updateLibrarySettings({ concurrency: 99 })).concurrency).toBe(4);
+    // 越界值夹到 1-10
+    expect((await service.updateLibrarySettings({ concurrency: 99 })).concurrency).toBe(10);
     expect((await service.updateLibrarySettings({ concurrency: 0 })).concurrency).toBe(1);
 
     // 改成 3 后模拟进程重启：从 library-settings.json 恢复，而不是回退环境变量 1

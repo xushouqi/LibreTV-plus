@@ -67,6 +67,26 @@ export interface LibraryReindexState {
   errors: Array<{ path: string; message: string }>;
 }
 
+/** 媒体库「按片名补海报」进度（GET/POST/DELETE /api/library/posters） */
+export interface LibraryPosterFillState {
+  running: boolean;
+  /** 扫描到的待补条目总数（缺本地封面的条目数） */
+  total: number;
+  /** 已处理（含跳过/失败） */
+  done: number;
+  /** 实际写入海报的条目数 */
+  fixed: number;
+  /** 因已有本地封面而跳过 */
+  skipped: number;
+  /** 未能补齐的条目数 */
+  failed: number;
+  /** 当前正在处理的条目片名 */
+  current: string | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  errors: Array<{ path: string; message: string }>;
+}
+
 /** 并发数范围（与服务端 1-4 档位、安卓缓存下载页一致） */
 export const MIN_LIBRARY_CONCURRENCY = 1;
 export const MAX_LIBRARY_CONCURRENCY = 4;

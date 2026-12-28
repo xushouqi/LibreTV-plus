@@ -1,0 +1,310 @@
+/**
+ * 媒体库「按片名补海报」：给媒体库里没有本地亲封面的条目补图。
+ *
+ * 背景：入库任务（movie/tv/variety）会在完成时自动写 poster.jpg；
+ * 手动拷进媒体库目录（或早期入库、当时采集站没给封面）的条目没有本地封面，
+ * 媒体库页只能显示占位图。这里扫描媒体库索引，对缺封面的条目：
+ *   1) 用片名（+年份/类型）到部署者配置的点播源 / 豆瓣 suggest 搜封面地址；
+ *   2) 下载写入条目目录（poster.jpg / poster.png；合集目录里的多部电影写 <视频基名>-poster.jpg）；
+ *   3) 完成后失效目录索引缓存，媒体库页立即可见。
+ *
+ * 状态与「重建播放索引」（library-reindex.ts）同模式：单实例、可查询、可取消、
+ * 后台串行执行并记录进度与逐条结果。
+ */
+
+import fsp from 'node:fs/promises';
+import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from './library-config';
+import { getLibraryIndexWithPosters, invalidateLibraryIndex } from './library-index';
+import { buildLibraryBrowse } from './library-browse';
+import { readNfoFile } from './library-nfo-read';
+import { isLibraryPosterFileName, isVideoStemPosterFileName } from './library-file';
+import {
+  downloadPosterImage,
+  resolvePosterSources,
+  searchPosterCover,
+  type PosterQuery,
+} from './library-poster-source';
+import type { LibraryBrowseItem } from './library-types';
+import type { SourceConfig } from './types';
+
+export interface LibraryPosterFillState {
+  running: boolean;
+  /** 扫描到的待补条目总数（缺本地封面的条目数） */
+  total: number;
+  /** 已处理（含跳过/失败） */
+  done: number;
+  /** 实际写入海报的条目数 */
+  fixed: number;
+  /** 因已有本地封面而跳过 */
+  skipped: number;
+  /** 处理失败（搜索无结果/下载失败/写盘失败） */
+  failed: number;
+  /** 当前正在处理的条目片名 */
+  current: string | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** 未能补齐的条目（附原因） */
+  errors: Array<{ path: string; message: string }>;
+}
+
+export interface LibraryPosterFillItem {
+  /** 目标目录（相对 LIBRARY_ROOT）：影片目录 / 剧名目录 / movies */
+  dir: string;
+  /** 需要写「视频同名封面」时的视频基名（合集目录 / movies 根目录散文件） */
+  stem?: string;
+  query: PosterQuery;
+}
+
+const GLOBAL_KEY = '__libretv_library_poster_fill__';
+/** 连续请求失败的源在本次任务内熔断（避免慢源拖慢每条） */
+const SOURCE_FAILURE_LIMIT = 3;
+
+interface PosterFillHolder {
+  state: LibraryPosterFillState;
+  controller: AbortController | null;
+  task: Promise<void> | null;
+}
+
+function emptyState(): LibraryPosterFillState {
+  return {
+    running: false,
+    total: 0,
+    done: 0,
+    fixed: 0,
+    skipped: 0,
+    failed: 0,
+    current: null,
+    startedAt: null,
+    finishedAt: null,
+    errors: [],
+  };
+}
+
+function getHolder(): PosterFillHolder {
+  const g = globalThis as unknown as Record<string, PosterFillHolder | undefined>;
+  if (!g[GLOBAL_KEY]) {
+    g[GLOBAL_KEY] = { state: emptyState(), controller: null, task: null };
+  }
+  return g[GLOBAL_KEY]!;
+}
+
+/** 当前补海报进度（不启动新任务） */
+export function getLibraryPosterFillStatus(): LibraryPosterFillState {
+  const s = getHolder().state;
+  return { ...s, errors: [...s.errors] };
+}
+
+/**
+ * 启动按片名补海报（幂等）：已在运行时直接返回当前状态。
+ * 实际处理在后台继续，通过 getLibraryPosterFillStatus 轮询。
+ */
+export function startLibraryPosterFill(opts?: { force?: boolean }): LibraryPosterFillState {
+  const holder = getHolder();
+  if (holder.state.running) return getLibraryPosterFillStatus();
+  if (!isLibraryEnabled()) throw new Error('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）');
+  const state = emptyState();
+  state.running = true;
+  state.startedAt = Date.now();
+  holder.state = state;
+  holder.controller = new AbortController();
+  holder.task = runPosterFill(holder, opts?.force === true).finally(() => {
+    holder.state.running = false;
+    holder.state.finishedAt = Date.now();
+    holder.state.current = null;
+    holder.controller = null;
+    holder.task = null;
+    // 补完海报目录索引立刻失效：媒体库页 15s 内就能看到封面
+    invalidateLibraryIndex();
+  });
+  return getLibraryPosterFillStatus();
+}
+
+/** 取消正在进行的补海报（当前条目处理完即停） */
+export function cancelLibraryPosterFill(): LibraryPosterFillState {
+  const holder = getHolder();
+  holder.controller?.abort(new Error('已取消'));
+  return getLibraryPosterFillStatus();
+}
+
+/**
+ * 从媒体库浏览条目算出「缺本地封面」的补图目标列表（纯逻辑，便于单测）。
+ *
+ * 规则与 buildLibraryBrowse 的命名一致：
+ *   - 剧集/综艺：海报放剧名目录：`<kind>/<剧名目录>/poster.jpg`（已有本地封面/任务外链封面则跳过）；
+ *   - 电影：优先放影片自己的目录：`movies/<影片目录>/poster.jpg`；
+ *     合集目录（同目录下多部电影共享一个目录）里每个视频写自己的 `<视频基名>-poster.jpg`，
+ *     直接放在 movies 根目录的散文件同理（`movies/<视频基名>-poster.jpg`）。
+ */
+export function planPosterTargets(items: LibraryBrowseItem[], force = false): LibraryPosterFillItem[] {
+  const targets: LibraryPosterFillItem[] = [];
+  // 合集目录：directory path → 该目录下电影条目数（>1 时写视频同名封面，避免互相覆盖）
+  const dirMovieCount = new Map<string, number>();
+  for (const it of items) {
+    if (it.kind !== 'movie' || !it.episodes[0]) continue;
+    const p = it.episodes[0].outputPath;
+    const dir = p.slice(0, p.lastIndexOf('/'));
+    dirMovieCount.set(dir, (dirMovieCount.get(dir) || 0) + 1);
+  }
+  for (const it of items) {
+    // 已有本地封面（/api/library/poster?...）→ 跳过；外链封面不算本地封面（不落盘）
+    const hasLocalPosterUrl = (it.posterUrl || '').startsWith('/api/library/poster?');
+    if (hasLocalPosterUrl && !force) continue;
+    const query: PosterQuery = { title: it.title, year: it.year, kind: it.kind };
+    if (it.kind === 'movie') {
+      const ep = it.episodes[0];
+      if (!ep) continue;
+      const outputPath = ep.outputPath;
+      const dir = outputPath.slice(0, outputPath.lastIndexOf('/'));
+      const fileName = outputPath.slice(outputPath.lastIndexOf('/') + 1);
+      const dirSegs = dir.split('/');
+      const isRootFile = dirSegs.length === 1; // movies/<file>.mp4
+      const multi = (dirMovieCount.get(dir) || 0) > 1;
+      // 目录里还有子目录（如合集目录下的分类子目录）时同样视为共享目录，写视频同名封面
+      const stem = fileName.replace(/\.[a-z0-9]+$/i, '');
+      if (isRootFile || multi) {
+        targets.push({ dir: isRootFile ? 'movies' : dir, stem, query });
+      } else {
+        targets.push({ dir, query });
+      }
+    } else {
+      // 剧集/综艺：剧名目录 = outputPath 的前两段（tv/<剧名>）
+      const ep = it.episodes[0];
+      if (!ep) continue;
+      const segs = ep.outputPath.split('/');
+      if (segs.length < 3) continue;
+      const dir = `${segs[0]}/${segs[1]}`;
+      targets.push({ dir, query });
+    }
+  }
+  return targets;
+}
+
+async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<void> {
+  const state = holder.state;
+  const cfg = getLibraryConfig();
+  const signal = holder.controller?.signal;
+  try {
+    const [tasks, snapshot] = await Promise.all([
+      import('./library-service').then((m) => m.listLibraryTasks()),
+      getLibraryIndexWithPosters({ force: true }),
+    ]);
+    const browse = await buildLibraryBrowse({
+      tasks,
+      entries: snapshot.entries,
+      posters: snapshot.posters,
+      resolveAbs: (relPath) => {
+        try {
+          return resolveInsideRoot(cfg.root, relPath);
+        } catch {
+          return null;
+        }
+      },
+      readNfo: readNfoFile,
+      now: Date.now(),
+    });
+    const targets = planPosterTargets(browse.items, force);
+    state.total = targets.length;
+    console.info(`[LibreTV] 开始按片名补海报：共 ${targets.length} 个缺封面条目`);
+
+    const sources: SourceConfig[] = resolvePosterSources();
+    // 源健康度：连续失败达到阈值的源本次熔断；一条源成功后清零
+    const sourceFailures = new Map<string, number>();
+    const banned = new Set<string>();
+
+    for (const target of targets) {
+      if (signal?.aborted) break;
+      state.current = target.query.title || target.dir;
+      const resolvedDir = target.dir;
+      let absDir: string;
+      try {
+        absDir = resolveInsideRoot(cfg.root, resolvedDir);
+      } catch {
+        state.failed += 1;
+        state.done += 1;
+        state.errors.push({ path: resolvedDir, message: '目录路径非法' });
+        continue;
+      }
+      try {
+        // 已有本地海报文件（force 重跑时也检查）→ 跳过，避免重复下载
+        if (!force && (await findExistingPoster(absDir, target.stem))) {
+          state.skipped += 1;
+          state.done += 1;
+          continue;
+        }
+        const { coverUrl, failedSourceKeys } = await searchPosterCover(target.query, sources, {
+          signal,
+          skipSourceKeys: banned,
+        });
+        for (const key of failedSourceKeys) {
+          const n = (sourceFailures.get(key) || 0) + 1;
+          sourceFailures.set(key, n);
+          if (n >= SOURCE_FAILURE_LIMIT) banned.add(key);
+        }
+        // 本次成功响应的源（未出现在 failedSourceKeys 里的）清零失败计数
+        for (const s of sources) {
+          if (!failedSourceKeys.includes(s.key)) sourceFailures.delete(s.key);
+        }
+        if (signal?.aborted) break;
+        if (!coverUrl) {
+          state.failed += 1;
+          state.done += 1;
+          state.errors.push({ path: resolvedDir, message: '未找到匹配的封面' });
+          console.warn(`[LibreTV] 补海报未找到封面：${resolvedDir}`);
+          continue;
+        }
+        await fsp.mkdir(absDir, { recursive: true });
+        // 目标文件名：普通目录写 poster.jpg/png；共享目录（合集/根目录散文件）写 <视频基名>-poster.<ext>
+        const destName = target.stem ? `${target.stem}-poster.jpg` : undefined;
+        const saved = await downloadPosterImage(coverUrl, absDir, { signal, timeoutMs: 20000, fileName: destName });
+        if (!saved) {
+          state.failed += 1;
+          state.done += 1;
+          state.errors.push({ path: resolvedDir, message: '封面下载失败' });
+          console.warn(`[LibreTV] 补海报下载失败：${resolvedDir}（${coverUrl}）`);
+          continue;
+        }
+        state.fixed += 1;
+        state.done += 1;
+        console.info(`[LibreTV] 补海报成功：${resolvedDir}（${coverUrl}）`);
+      } catch (err) {
+        if (signal?.aborted) break;
+        const message = err instanceof Error ? err.message : String(err);
+        state.failed += 1;
+        state.done += 1;
+        state.errors.push({ path: resolvedDir, message });
+        console.warn(`[LibreTV] 补海报失败：${resolvedDir}：${message}`);
+      }
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    state.errors.push({ path: '', message });
+    console.warn(`[LibreTV] 补海报异常：${message}`);
+  } finally {
+    console.info(
+      `[LibreTV] 补海报结束：成功 ${state.fixed}，跳过 ${state.skipped}，失败 ${state.failed}` +
+        (holder.controller?.signal.aborted ? '（已取消）' : '')
+    );
+  }
+}
+
+/**
+ * 目录里是否已有本地封面文件：
+ *   - 非同名封面目标（普通影片目录 / 剧名目录）：有任意目录级 poster/folder 即算已有；
+ *   - 同名封面目标（合集目录 / movies 根目录散文件）：必须有该视频自己的 `<stem>-poster.*`，
+ *     不能因为同目录里别的影片有同名封面就跳过。
+ */
+export async function findExistingPoster(dirAbs: string, stem?: string): Promise<boolean> {
+  try {
+    const items = await fsp.readdir(dirAbs);
+    for (const name of items) {
+      if (stem) {
+        if (isVideoStemPosterFileName(name, stem)) return true;
+        continue;
+      }
+      if (isLibraryPosterFileName(name)) return true;
+    }
+  } catch {
+    /* 目录不存在：按无封面处理 */
+  }
+  return false;
+}

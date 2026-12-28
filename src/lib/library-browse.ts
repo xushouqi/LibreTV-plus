@@ -7,7 +7,7 @@
  */
 
 import { baseNameOfShowDir, type LibraryIndexEntry } from './library-index';
-import { isLibraryPosterFileName } from './library-file';
+import { isLibraryPosterFileName, isStemPosterFileName } from './library-file';
 import { libraryFileUrl, libraryPosterUrl } from './library-match';
 import { parseMovieFileName, resolveMovieFolder } from './library-movie-title';
 import { sanitizeName } from './library-naming';
@@ -188,6 +188,13 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
   }
 
   const movieItems: LibraryBrowseItem[] = [];
+  // 每个电影目录下的影片数：合集目录（>1）不套用目录级封面兜底，避免所有影片同图
+  const movieDirCount = new Map<string, number>();
+  for (const e of allEntries) {
+    if (e.kind !== 'movie') continue;
+    const key = normPathKey(dirOf(e.outputPath));
+    movieDirCount.set(key, (movieDirCount.get(key) || 0) + 1);
+  }
   interface EpisodicGroup {
     id: string;
     kind: LibraryKind;
@@ -240,11 +247,17 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
         nfo?.year ||
         /(?:19|20)\d{2}/.exec(rawFileTitle)?.[0] ||
         undefined;
+      // 电影封面只认索引扫描为这部电影定位到的封面（目录级 poster/folder 或它自己的
+      // <视频基名>-poster.jpg）。合集目录里多部电影共享的目录级封面不会套到每部电影上
+      //（索引扫描只在「单片目录」时把目录封面下传）；这种目录里各片用自己的同名封面。
+      const posterBaseName = (e.posterPath || '').split('/').pop() || '';
+      const sharedDir = (movieDirCount.get(normPathKey(relDir)) || 0) > 1;
       const localPoster =
-        posterDirMap.get(normPathKey(relDir)) ||
-        (e.posterPath && isLibraryPosterFileName(e.posterPath.split('/').pop() || '')
+        e.posterPath && (isLibraryPosterFileName(posterBaseName) || isStemPosterFileName(posterBaseName))
           ? e.posterPath
-          : undefined);
+          : !sharedDir
+            ? posterDirMap.get(normPathKey(relDir))
+            : undefined;
       const desc = taskMeta?.desc || nfo?.plot || undefined;
       const metaActorList = metaActors(taskMeta);
       const metaGenreList = metaGenres(taskMeta);

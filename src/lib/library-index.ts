@@ -1,7 +1,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getLibraryConfig, isLibraryEnabled } from './library-config';
-import { isLibraryPosterFileName } from './library-file';
+import { isLibraryPosterFileName, isVideoStemPosterFileName, videoStemOf } from './library-file';
 import type { LibraryKind } from './library-types';
 
 /**
@@ -107,15 +107,27 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
     posterPath: string | undefined
   ): Promise<void> => {
     const items = await readDirSafe(absDir);
-    let currentPoster = posterPath;
+    // 目录级封面：只认本科目录自己的 poster.jpg/folder.jpg；
+    // 跨层继承仅限「上级目录里只有这一部影片」（单片影片目录）——
+    // 合集目录下多部影片共享目录，若继承会让所有影片都用同一张图；
+    // 这时每部影片用自己的「视频同名封面」<视频基名>-poster.jpg。
+    let currentDirPoster = posterPath;
+    let dirHasSubdir = false;
+    let mp4Count = 0;
+    for (const it of items) {
+      if (it.name.startsWith('.')) continue;
+      if (it.isDirectory()) dirHasSubdir = true;
+      else if (it.isFile() && /\.mp4$/i.test(it.name)) mp4Count += 1;
+    }
     if (relDir) {
       const found = items.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
       if (found) {
-        const posterRel = `movies/${relDir}/${found.name}`;
-        posters.push({ dir: `movies/${relDir}`, relPath: posterRel });
-        currentPoster = posterRel;
+        currentDirPoster = `movies/${relDir}/${found.name}`;
+        posters.push({ dir: `movies/${relDir}`, relPath: currentDirPoster });
       }
     }
+    // 该目录是「独立影片目录」（无子目录、只有一部 mp4）时，才向子级传递目录级封面
+    const singleMovieDir = !dirHasSubdir && mp4Count === 1;
     for (const item of items) {
       if (item.name.startsWith('.')) continue;
       const abs = path.join(absDir, item.name);
@@ -127,7 +139,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
             relDir ? `${relDir}/${item.name}` : item.name,
             showName || item.name,
             depth + 1,
-            currentPoster
+            singleMovieDir ? currentDirPoster : undefined
           );
         }
         continue;
@@ -138,6 +150,14 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
       const relPath = `${relDir ? `${relDir}/` : ''}${item.name}`;
       // 展示名：有影片目录时用顶层影片目录名；顶层散文件用文件名（去扩展名）
       const displayName = showName || item.name.replace(/\.mp4$/i, '');
+      // 视频同名封面（<视频基名>-poster.jpg / -folder.jpg）优先于目录级封面
+      const stem = videoStemOf(item.name);
+      const stemPoster = items.find((it) => it.isFile() && isVideoStemPosterFileName(it.name, stem));
+      const posterRel = stemPoster
+        ? `movies/${relDir ? `${relDir}/` : ''}${stemPoster.name}`
+        : singleMovieDir
+          ? currentDirPoster
+          : undefined;
       entries.push({
         kind: 'movie',
         // 有影片目录时记录「顶层影片目录名」，用于 browse 的合集兜底命名；showName 为空表示顶层散文件
@@ -148,7 +168,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
         outputPath: `movies/${relPath}`,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
-        posterPath: currentPoster,
+        posterPath: posterRel,
       });
     }
   };

@@ -12,6 +12,7 @@ import {
   MAX_LIBRARY_CONCURRENCY,
   MIN_LIBRARY_CONCURRENCY,
   SHOW_LIBRARY_MANAGER_EVENT,
+  type LibraryPosterFillState,
   type LibraryReindexState,
   type LibraryStatus,
   type LibrarySubscription,
@@ -69,6 +70,9 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
   /** 存量文件「重建播放索引」进度（fMP4 → 标准 MP4） */
   const [reindex, setReindex] = useState<LibraryReindexState | null>(null);
   const [reindexBusy, setReindexBusy] = useState(false);
+  /** 按片名补海报进度（缺本地封面的条目） */
+  const [posterFill, setPosterFill] = useState<LibraryPosterFillState | null>(null);
+  const [posterFillBusy, setPosterFillBusy] = useState(false);
   /** 展开/收起的剧集组键集合（默认全部收起：一部剧几十集不该把列表撑爆） */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
 
@@ -83,16 +87,18 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
 
   const refresh = useCallback(async () => {
     try {
-      const [tasksRes, statusRes, subsRes, reindexRes] = await Promise.all([
+      const [tasksRes, statusRes, subsRes, reindexRes, posterRes] = await Promise.all([
         api.libraryTasks(),
         api.libraryStatus(false),
         api.librarySubscriptions().catch(() => ({ subscriptions: [] as LibrarySubscription[] })),
         api.libraryReindexStatus().catch(() => null),
+        api.libraryPosterFillStatus().catch(() => null),
       ]);
       setTasks(tasksRes.tasks);
       setStatus(statusRes);
       setSubscriptions(subsRes.subscriptions);
       if (reindexRes) setReindex(reindexRes.state);
+      if (posterRes) setPosterFill(posterRes.state);
       setError(null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '读取入库任务失败');
@@ -111,11 +117,12 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
     if (!isOpen) return;
     const hasActive =
       (reindex?.running ?? false) ||
+      (posterFill?.running ?? false) ||
       tasks.some((t) => t.status === 'waiting' || t.status === 'downloading' || t.status === 'processing');
     const interval = hasActive ? 1500 : 10_000;
     const timer = setInterval(() => void refresh(), interval);
     return () => clearInterval(timer);
-  }, [isOpen, tasks, reindex?.running, refresh]);
+  }, [isOpen, tasks, reindex?.running, posterFill?.running, refresh]);
 
   const onCancel = async (t: LibraryTask) => {
     try {
@@ -189,6 +196,36 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
       toast(err instanceof ApiError ? err.message : '取消索引重建失败', 'error');
     } finally {
       setReindexBusy(false);
+    }
+  };
+
+  const onStartPosterFill = async () => {
+    if (posterFillBusy) return;
+    setPosterFillBusy(true);
+    try {
+      const res = await api.libraryStartPosterFill();
+      setPosterFill(res.state);
+      toast('已开始按片名补海报，可后台运行', 'info');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '启动补海报失败', 'error');
+    } finally {
+      setPosterFillBusy(false);
+    }
+  };
+
+  const onCancelPosterFill = async () => {
+    if (posterFillBusy) return;
+    setPosterFillBusy(true);
+    try {
+      const res = await api.libraryCancelPosterFill();
+      setPosterFill(res.state);
+      toast('已请求取消，当前条目处理完即停止', 'info');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '取消补海报失败', 'error');
+    } finally {
+      setPosterFillBusy(false);
     }
   };
 
@@ -414,6 +451,80 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
               ))}
               {reindex.errors.length > 3 && (
                 <p className="text-xs text-faint">另有 {reindex.errors.length - 3} 个文件失败</p>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 按片名补海报：手动拷进媒体库（或早期入库时源站没封面）的条目没有本地海报，
+            按片名到点播源/豆瓣搜封面并写入条目目录，媒体库页即可显示封面 */}
+        <div className="card p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-sm font-medium text-content">按片名补海报</span>
+              {posterFill?.running && (
+                <span className="text-xs text-faint">
+                  进行中 {posterFill.done}/{posterFill.total || '?'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {posterFill?.running ? (
+                <button
+                  type="button"
+                  className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors disabled:opacity-60"
+                  disabled={posterFillBusy}
+                  onClick={() => void onCancelPosterFill()}
+                >
+                  取消
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors disabled:opacity-60"
+                  disabled={posterFillBusy}
+                  onClick={() => void onStartPosterFill()}
+                >
+                  补海报
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-faint leading-relaxed">
+            给没有本地封面的条目按片名搜索封面（先查点播源，再兜底豆瓣），下载写入条目目录的 poster.jpg。
+            已有封面的条目自动跳过；合集目录里的影片写入各自的「视频名-poster.jpg」，不会互相覆盖。
+          </p>
+          {posterFill?.running && (
+            <div className="space-y-1">
+              <div className="h-1.5 rounded-full bg-chip overflow-hidden">
+                <div
+                  className="h-full bg-accent transition-all"
+                  style={{
+                    width: `${Math.max(
+                      0,
+                      Math.min(100, posterFill.total > 0 ? (posterFill.done / posterFill.total) * 100 : 0)
+                    )}%`,
+                  }}
+                />
+              </div>
+              {posterFill.current && <p className="text-xs text-faint break-all">正在处理：{posterFill.current}</p>}
+              <p className="text-xs text-faint">
+                成功 {posterFill.fixed} · 跳过 {posterFill.skipped} · 失败 {posterFill.failed}
+              </p>
+            </div>
+          )}
+          {!posterFill?.running && posterFill?.finishedAt && (
+            <div className="space-y-0.5">
+              <p className="text-xs text-faint">
+                上次补海报：成功 {posterFill.fixed} · 跳过 {posterFill.skipped} · 失败 {posterFill.failed}
+              </p>
+              {posterFill.errors.slice(0, 3).map((e) => (
+                <p key={e.path} className="text-xs text-red-500 break-all leading-relaxed">
+                  {e.path}：{e.message}
+                </p>
+              ))}
+              {posterFill.errors.length > 3 && (
+                <p className="text-xs text-faint">另有 {posterFill.errors.length - 3} 个条目未补上</p>
               )}
             </div>
           )}

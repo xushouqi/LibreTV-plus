@@ -108,6 +108,38 @@ export function isLibraryPosterFileName(name: string): boolean {
   return (LIBRARY_POSTER_CANDIDATES as readonly string[]).includes(lower);
 }
 
+/** 视频同名封面（`<视频基名>-poster.jpg` 等）允许的扩展名 */
+const POSTER_SUFFIX_EXTS = ['jpg', 'jpeg', 'png', 'webp'] as const;
+
+/**
+ * 把「视频文件名」转成它的同名封面基名：去掉 .mp4 扩展名。
+ * 用于合集目录场景——同一目录下可能有多部电影，共用一个 poster.jpg 会互相覆盖，
+ * 因此支持每部电影自己的 `<视频基名>-poster.jpg`（以及 `-folder.jpg`）。
+ */
+export function videoStemOf(videoFileName: string): string {
+  return videoFileName.replace(/\.[a-z0-9]+$/i, '');
+}
+
+/** 判断文件名是否是给定视频的同名封面：`<stem>-poster.<ext>` / `<stem>-folder.<ext>` */
+export function isVideoStemPosterFileName(name: string, videoStem: string): boolean {
+  if (!name || !videoStem) return false;
+  const lower = name.toLowerCase();
+  for (const ext of POSTER_SUFFIX_EXTS) {
+    if (lower === `${videoStem.toLowerCase()}-poster.${ext}`) return true;
+    if (lower === `${videoStem.toLowerCase()}-folder.${ext}`) return true;
+  }
+  return false;
+}
+
+/** 判断任意文件名是否是「视频同名封面」（`<任意基名>-poster.<ext>`） */
+export function isStemPosterFileName(name: string): boolean {
+  const lower = (name || '').toLowerCase();
+  for (const ext of POSTER_SUFFIX_EXTS) {
+    if (lower.endsWith(`-poster.${ext}`) || lower.endsWith(`-folder.${ext}`)) return true;
+  }
+  return false;
+}
+
 /** 封面文件的 Content-Type（不认识的扩展名返回 null） */
 export function libraryPosterContentType(relPath: string): string | null {
   const lower = relPath.toLowerCase();
@@ -126,8 +158,13 @@ export function isLibraryPosterPath(relPath: string): boolean {
   if (relPath.includes('\0') || relPath.includes('\\')) return false;
   if (relPath.startsWith('/')) return false;
   const segments = relPath.split('/');
-  if (segments.length < 3) return false;
+  const last = segments[segments.length - 1];
+  // 允许 movies 根目录下的「视频同名封面」（movies/片名-poster.jpg，2 段）：
+  // 直接放在 movies 根目录的电影也应有自己的封面；目录级 poster.jpg 仍要求至少 3 段，
+  // 避免一张图覆盖整个电影库。
+  const rootStemPoster = segments.length === 2 && segments[0] === 'movies' && isStemPosterFileName(last);
+  if (!rootStemPoster && segments.length < 3) return false;
   if (!LIBRARY_MEDIA_ROOTS.has(segments[0])) return false;
   if (!isValidSegments(segments)) return false;
-  return isLibraryPosterFileName(segments[segments.length - 1]);
+  return isLibraryPosterFileName(last) || isStemPosterFileName(last);
 }

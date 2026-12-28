@@ -383,6 +383,67 @@ describe('buildLibraryBrowse', () => {
     expect(item.updatedAt).toBe(9000);
   });
 
+  it('合集目录封面：每部电影用自己的同名封面，目录级 poster 不套给合集里的所有影片', async () => {
+    const entries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'movie',
+        showName: '漫威合集',
+        outputPath: 'movies/漫威合集/01.钢铁侠.mp4',
+        posterPath: 'movies/漫威合集/01.钢铁侠-poster.jpg',
+      }),
+      entry({
+        kind: 'movie',
+        showName: '漫威合集',
+        outputPath: 'movies/漫威合集/02.黑寡妇.mp4',
+        // 没轮到它补海报/没同名封面：即使目录里有 poster.jpg 也不能套用它
+      }),
+    ];
+    const res = await buildLibraryBrowse({
+      tasks: [],
+      entries,
+      posters: [{ dir: 'movies/漫威合集', relPath: 'movies/漫威合集/poster.jpg' }],
+      resolveAbs,
+      readNfo,
+    });
+    const byPath = new Map(res.items.map((i) => [i.episodes[0].outputPath, i]));
+    expect(byPath.get('movies/漫威合集/01.钢铁侠.mp4')!.posterUrl).toBe(
+      '/api/library/poster?path=' + encodeURIComponent('movies/漫威合集/01.钢铁侠-poster.jpg')
+    );
+    expect(byPath.get('movies/漫威合集/02.黑寡妇.mp4')!.posterUrl).toBeUndefined();
+  });
+
+  it('单片目录与剧集目录：目录级封面照常生效（含 folder.jpg 回退）', async () => {
+    const entries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'movie',
+        showName: '盗梦空间 (2010)',
+        outputPath: 'movies/盗梦空间 (2010)/盗梦空间 (2010).mp4',
+        posterPath: 'movies/盗梦空间 (2010)/folder.jpg',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '安娜',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/安娜/8集版/Anna.S01E01.mp4',
+      }),
+    ];
+    const res = await buildLibraryBrowse({
+      tasks: [],
+      entries,
+      posters: [
+        { dir: 'tv/安娜', relPath: 'tv/安娜/poster.jpg' },
+        { dir: 'movies/盗梦空间 (2010)', relPath: 'movies/盗梦空间 (2010)/folder.jpg' },
+      ],
+      resolveAbs,
+      readNfo,
+    });
+    const movie = res.items.find((i) => i.kind === 'movie')!;
+    expect(movie.posterUrl).toContain('folder.jpg');
+    const show = res.items.find((i) => i.kind === 'tv')!;
+    expect(decodeURIComponent(show.posterUrl!)).toContain('tv/安娜/poster.jpg');
+  });
+
   it('排序：最近更新倒序', async () => {
     const res = await buildLibraryBrowse({
       tasks: [],

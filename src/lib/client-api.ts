@@ -362,6 +362,24 @@ export const api = {
       method: 'DELETE',
     }),
 
+  /** 按片名补海报：查询进度 */
+  libraryPosterFillStatus: () =>
+    request<{ state: import('./library-client').LibraryPosterFillState }>('/api/library/posters'),
+
+  /** 启动按片名补海报（幂等）；force=true 时连已有本地封面的条目也重新抓（覆盖） */
+  libraryStartPosterFill: (payload?: { force?: boolean }) =>
+    request<{ state: import('./library-client').LibraryPosterFillState }>('/api/library/posters', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  /** 取消正在进行的补海报 */
+  libraryCancelPosterFill: () =>
+    request<{ state: import('./library-client').LibraryPosterFillState }>('/api/library/posters', {
+      method: 'DELETE',
+    }),
+
   /** 订阅追更列表 */
   librarySubscriptions: () =>
     request<{ subscriptions: import('./library-client').LibrarySubscription[] }>('/api/library/subscriptions'),

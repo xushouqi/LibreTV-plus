@@ -5,9 +5,9 @@
 #   2) /mnt/nas/media/variety 目录（属主 568:568，ACL 继承同 movies/tv）
 #   3) Jellyfin 后台生成 API Key，填入 JELLYFIN_API_KEY
 #   4) 镜像（二选一）：
-#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.20（amd64+arm64，可匿名拉取），
+#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.21（amd64+arm64，可匿名拉取），
 #        即下方 image 默认值，NAS 上只需 sudo docker pull；
-#      - 或本地构建 docker build -t libretv-nas:2.25.20 . 后把 image 改回 libretv-nas:2.25.20。
+#      - 或本地构建 docker build -t libretv-nas:2.25.21 . 后把 image 改回 libretv-nas:2.25.21。
 #   ⚠️ 若 NAS 上 curl/docker pull 报 DNS 解析失败，先修 /etc/resolv.conf 的旧 IPv6 DNS
 #      （见操作单 §1.0：2408:820c:3448:cb40::1 已随前缀轮换失效，改为 223.5.5.5）。
 #
@@ -20,8 +20,8 @@
 
 services:
   libretv:
-    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.20
-    image: ghcr.io/xushouqi/libretv-plus:2.25.20
+    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.21
+    image: ghcr.io/xushouqi/libretv-plus:2.25.21
     container_name: libretv
     restart: unless-stopped
     user: "568:568"

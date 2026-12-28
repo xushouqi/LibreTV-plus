@@ -860,3 +860,42 @@ describe('失败自动重试（上游抖动不必人工点重试）', () => {
     for (const msg of notRetryable) expect(service.isRetryableLibraryFailure(msg), String(msg)).toBe(false);
   });
 });
+
+//xu 20261228 清空已完成任务记录：只删任务记录，不删媒体库文件
+describe('clearCompletedLibraryTasks · 清空已完成任务（不删文件）', () => {
+  it('只删除 completed 任务记录，保留文件与失败任务', async () => {
+    const t1 = await service.createLibraryTask({
+      kind: 'movie', title: '已入库片', year: '2025', url: 'https://x/ok.m3u8',
+    });
+    await waitFor(async () => {
+      const list = await service.listLibraryTasks();
+      return list.some((t) => t.id === t1.id && t.status === 'completed');
+    });
+    // 让后续任务失败
+    downloadControl.impl = async () => {
+      throw new Error('源站返回 HTTP 404，无法下载');
+    };
+    const t2 = await service.createLibraryTask({
+      kind: 'movie', title: '失败片', year: '2025', url: 'https://x/fail.m3u8',
+    });
+    await waitFor(async () => {
+      const list = await service.listLibraryTasks();
+      return list.some((t) => t.id === t2.id && t.status === 'failed');
+    });
+
+    // 记录已入库文件路径并确认存在
+    const listBefore = await service.listLibraryTasks();
+    const doneTask = listBefore.find((t) => t.id === t1.id)!;
+    expect(doneTask.outputPath).toBeTruthy();
+    const outputFile = path.join(root, doneTask.outputPath!);
+    await expect(fsp.access(outputFile)).resolves.toBeUndefined();
+
+    // 清空：仅 completed 被删，文件保留，失败任务保留
+    const removed = await service.clearCompletedLibraryTasks();
+    expect(removed).toBe(1);
+    const after = await service.listLibraryTasks();
+    expect(after.some((t) => t.id === t1.id)).toBe(false);
+    expect(after.some((t) => t.id === t2.id)).toBe(true);
+    await expect(fsp.access(outputFile)).resolves.toBeUndefined();
+  });
+});

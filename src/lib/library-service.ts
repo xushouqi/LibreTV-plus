@@ -521,6 +521,25 @@ export async function removeLibraryTasksWhere(predicate: (task: LibraryTask) => 
   return ids.size;
 }
 
+/**
+ * 清空「已完成」任务记录（20261228）：
+ * 只删任务记录与分段临时缓存，**不动**媒体库里已经入库的 mp4 / NFO / 海报。
+ * 媒体库条目由目录扫描继续展示，因此清空后片子在媒体库页照旧可看可播。
+ */
+export async function clearCompletedLibraryTasks(): Promise<number> {
+  await ensureLibraryLoaded(); //xu 20261228 清空前确保任务已从磁盘载入
+  const state = getState();
+  const matched = state.tasks.filter((t) => t.status === 'completed'); //xu 20261228 只清 completed（下载中/失败/排队保留）
+  if (!matched.length) return 0;
+  const ids = new Set(matched.map((t) => t.id)); //xu 20261228 先收集 id，避免边遍历边删
+  for (let i = state.tasks.length - 1; i >= 0; i--) {
+    if (ids.has(state.tasks[i].id)) state.tasks.splice(i, 1); //xu 20261228 倒序移除
+  }
+  for (const id of ids) await dropTaskCache(id); //xu 20261228 只清 .libretv-tmp 分段缓存，不碰媒体库文件
+  await persistTasks(); //xu 20261228 落盘
+  return ids.size;
+}
+
 /** 触发队列调度（不阻塞调用方） */
 export function schedulePump(): void {
   void pump();

@@ -340,6 +340,12 @@ export const api = {
       method: 'DELETE',
     }),
 
+  /** 清空全部已完成任务记录（不删媒体库文件，20261228） */
+  libraryClearCompletedTasks: () =>
+    request<{ success: boolean; removed: number }>('/api/library/tasks/clear-completed', {
+      method: 'DELETE',
+    }),
+
   libraryRetryTask: (id: string) =>
     request<{ task: import('./library-client').LibraryTask }>(
       `/api/library/tasks/${encodeURIComponent(id)}/retry`,

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Drawer } from './drawer';
+import { ConfirmDialog } from './confirm-dialog'; //xu 20261228 清空已完成记录前二次确认
 import { Dropdown } from './dropdown';
 import { Icon } from './icon';
 import { useToast } from './toast';
@@ -75,6 +76,13 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
   const [posterFillBusy, setPosterFillBusy] = useState(false);
   /** 展开/收起的剧集组键集合（默认全部收起：一部剧几十集不该把列表撑爆） */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  //xu 20261228 入库抽屉分「订阅 / 下载」两个标签页，默认打开「下载」
+  const [tab, setTab] = useState<'subscriptions' | 'downloads'>('downloads');
+  //xu 20261228 下载标签页内「下载中 / 已完成」分开显示
+  const [downloadView, setDownloadView] = useState<'active' | 'completed'>('active');
+  //xu 20261228 清空全部已完成任务记录的二次确认
+  const [clearDoneConfirm, setClearDoneConfirm] = useState(false);
+  const [clearingDone, setClearingDone] = useState(false);
 
   const toggleGroup = (key: string) => {
     setExpandedGroups((prev) => {
@@ -151,8 +159,48 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
 
   const currentConcurrency = status?.concurrency ?? MIN_LIBRARY_CONCURRENCY;
   const runningCount = status?.running ?? 0;
+  //xu 20261228 下载标签页把任务拆成「下载中（非终态）」「已完成」「失败」三组
+  const activeTasks = useMemo(
+    () => tasks.filter((t) => t.status === 'waiting' || t.status === 'downloading' || t.status === 'processing'),
+    [tasks]
+  );
+  const completedTasks = useMemo(() => tasks.filter((t) => t.status === 'completed'), [tasks]);
+  const failedTasks = useMemo(() => tasks.filter((t) => t.status === 'failed'), [tasks]);
+  const subCount = subscriptions.length; //xu 20261228 订阅标签页角标
+
   // 剧集/综艺按「片名+季」聚合成可折叠组；电影单条平铺
-  const { groups, movies } = useMemo(() => groupLibraryTasks(tasks), [tasks]);
+  const { groups, movies } = useMemo(() => groupLibraryTasks(activeTasks), [activeTasks]); //xu 20261228 下载中视图
+  const { groups: doneGroups, movies: doneMovies } = useMemo(
+    () => groupLibraryTasks(completedTasks),
+    [completedTasks]
+  ); //xu 20261228 已完成视图单独分组
+
+  //xu 20261228 单个清理已完成任务记录（只删记录，不删文件）
+  const onPurgeTask = async (t: LibraryTask) => {
+    try {
+      await api.libraryPurgeTask(t.id);
+      toast(`《${t.title}》已清理任务记录`, 'info');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '清理任务记录失败', 'error');
+    }
+  };
+
+  //xu 20261228 清空全部已完成任务记录（不删媒体库文件）
+  const onClearCompleted = async () => {
+    if (clearingDone) return;
+    setClearingDone(true);
+    try {
+      const res = await api.libraryClearCompletedTasks();
+      toast(res.removed > 0 ? `已清空 ${res.removed} 条已完成任务记录（文件保留）` : '没有已完成任务', 'success');
+      setClearDoneConfirm(false);
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '清空已完成任务失败', 'error');
+    } finally {
+      setClearingDone(false);
+    }
+  };
 
   const onSelectConcurrency = async (n: number) => {
     if (savingConcurrency || n === currentConcurrency) return;
@@ -289,27 +337,38 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
           当前同时下载 {currentConcurrency} 个任务，其余排队。
         </p>
 
-        {/* 并发数设置卡片：下拉选择同时下载数（1-10 档位）。
-            不能套 .card——.card 带 overflow-hidden，会把下拉浮层裁掉 */}
-        <div className="rounded-lg bg-card border border-line p-3 space-y-2.5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="text-sm font-medium text-content">同时下载</span>
-              {runningCount > 0 && <span className="text-xs text-faint">进行中 {runningCount}</span>}
-            </div>
-            <Dropdown
-              value={String(currentConcurrency)}
-              onChange={(v) => void onSelectConcurrency(Number(v))}
-              options={concurrencyOptions.map((n) => ({ value: String(n), label: `${n} 个` }))}
-              ariaLabel="同时下载任务数"
-              className="shrink-0 w-28 [&>button]:h-9 [&>button]:py-0"
-            />
-          </div>
-          <p className="text-xs text-faint leading-relaxed">
-            总带宽不变，调高只是让多集分摊——单集速度会变慢。批量入库多集时 2-3 更快下完；档位越高内存与源站压力越大，高并发建议不超过带宽与磁盘的承受范围；只下一集保持 1。
-          </p>
+        {/* xu 20261228 入库面板分「订阅 / 下载」两个标签页，默认打开「下载」 */}
+        <div //xu 20261228 顶层标签切换条
+          className="flex items-center gap-1 rounded-lg bg-surface-raised p-1"
+          role="tablist"
+          aria-label="入库面板视图"
+        >
+          {(
+            [
+              ['downloads', '下载', activeTasks.length + completedTasks.length],
+              ['subscriptions', '订阅', subCount],
+            ] as Array<['downloads' | 'subscriptions', string, number]>
+          ).map(([value, label, count]) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={tab === value}
+              className={cn(
+                'flex-1 px-3 py-1.5 rounded-md text-sm transition-colors',
+                tab === value ? 'bg-surface text-content shadow-sm' : 'text-muted hover:text-content'
+              )}
+              onClick={() => setTab(value)}
+            >
+              {label}
+              <span className="ml-1 text-[11px] text-faint">{count}</span>
+            </button>
+          ))}
         </div>
 
+        {/* xu 20261228 订阅标签页：订阅追更列表 */}
+        {tab === 'subscriptions' && (
+          <>
         {/* 订阅追更：当前与后续新集自动入库（后台每小时刷新） */}
         <div className="card p-3 space-y-2">
           <div className="flex items-center justify-between gap-2">
@@ -380,6 +439,32 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
               })}
             </div>
           )}
+        </div>
+          </>
+        )}
+
+        {/* xu 20261228 下载标签页：并发设置 + 维护工具 + 任务列表 */}
+        {tab === 'downloads' && (
+          <>
+        {/* 并发数设置卡片：下拉选择同时下载数（1-10 档位）。
+            不能套 .card——.card 带 overflow-hidden，会把下拉浮层裁掉 */}
+        <div className="rounded-lg bg-card border border-line p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-sm font-medium text-content">同时下载</span>
+              {runningCount > 0 && <span className="text-xs text-faint">进行中 {runningCount}</span>}
+            </div>
+            <Dropdown
+              value={String(currentConcurrency)}
+              onChange={(v) => void onSelectConcurrency(Number(v))}
+              options={concurrencyOptions.map((n) => ({ value: String(n), label: `${n} 个` }))}
+              ariaLabel="同时下载任务数"
+              className="shrink-0 w-28 [&>button]:h-9 [&>button]:py-0"
+            />
+          </div>
+          <p className="text-xs text-faint leading-relaxed">
+            总带宽不变，调高只是让多集分摊——单集速度会变慢。批量入库多集时 2-3 更快下完；档位越高内存与源站压力越大，高并发建议不超过带宽与磁盘的承受范围；只下一集保持 1。
+          </p>
         </div>
 
         {/* 播放索引重建：早期入库的 HLS 剧集是 fMP4（moof/mdat 分片、无样本索引），
@@ -530,86 +615,229 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
           )}
         </div>
 
+        {/* xu 20261228 下载标签页内「下载中 / 已完成」分开显示 */}
+        <div //xu 20261228 下载中/已完成切换条
+          className="flex items-center gap-1 rounded-lg bg-surface-raised p-1"
+          role="tablist"
+          aria-label="下载任务状态"
+        >
+          {(
+            [
+              ['active', '下载中', activeTasks.length],
+              ['completed', '已完成', completedTasks.length],
+            ] as Array<['active' | 'completed', string, number]>
+          ).map(([value, label, count]) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={downloadView === value}
+              className={cn(
+                'flex-1 px-2 py-1 rounded-md text-xs transition-colors',
+                downloadView === value ? 'bg-surface text-content shadow-sm' : 'text-muted hover:text-content'
+              )}
+              onClick={() => setDownloadView(value)}
+            >
+              {label}
+              <span className="ml-1 text-[11px] text-faint">{count}</span>
+            </button>
+          ))}
+        </div>
+
         {error && (
           <div className="rounded-lg bg-chip px-3 py-2 text-xs text-muted">
             {error}
           </div>
         )}
-        {loaded && tasks.length === 0 && !error && (
-          <div className="py-10 text-center text-sm text-faint">
-            暂无入库任务。在播放页或详情页点击「入库」开始。
-          </div>
+
+        {downloadView === 'active' && ( //xu 20261228 下载中视图
+          <>
+            {loaded && activeTasks.length === 0 && failedTasks.length === 0 && !error && (
+              <div className="py-10 text-center text-sm text-faint">
+                暂无下载中的任务。在播放页或详情页点击「入库」开始。
+              </div>
+            )}
+            {/* xu 20261228 下载中：按剧集/综艺分组，电影平铺 */}
+            {groups.map((g) => {
+              const expanded = expandedGroups.has(g.key);
+              const seasonText = g.kind !== 'movie' ? `S${String(g.season).padStart(2, '0')}` : '';
+              return (
+                <div key={g.key} className="card overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    aria-label={`${expanded ? '收起' : '展开'}《${g.title}》的单集任务`}
+                    className="w-full flex items-start justify-between gap-2 p-3 text-left hover:bg-hover/40 transition-colors"
+                    onClick={() => toggleGroup(g.key)}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm text-content truncate">
+                        {g.title}
+                        {g.year ? ` (${g.year})` : ''}
+                      </p>
+                      <p className="text-xs text-faint">
+                        {LIBRARY_KIND_LABEL[g.kind]}
+                        {seasonText ? ` · ${seasonText}` : ''}
+                        {' · '}
+                        {libraryGroupSummary(g)}
+                        {' · '}共 {g.total} 集
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                      <span className="text-xs text-faint">{g.progress}%</span>
+                      <Icon
+                        name="chevronDown"
+                        className={cn(
+                          'w-4 h-4 text-faint transition-transform duration-200',
+                          expanded && 'rotate-180'
+                        )}
+                      />
+                    </div>
+                  </button>
+                  {(g.active > 0 || g.completed === g.total) && (
+                    <div className="h-1.5 bg-chip overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${g.failed === 0 && g.active === 0 ? 'bg-emerald-500' : 'bg-accent'}`}
+                        style={{ width: `${Math.max(0, Math.min(100, g.progress))}%` }}
+                      />
+                    </div>
+                  )}
+                  {expanded && (
+                    <div className="border-t border-line divide-y divide-line">
+                      {g.tasks.map((t) => (
+                        <LibraryTaskRow
+                          key={t.id}
+                          task={t}
+                          compact
+                          onRetry={() => void onRetry(t)}
+                          onCancel={() => void onCancel(t)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {movies.map((t) => (
+              <LibraryTaskRow
+                key={t.id}
+                task={t}
+                onRetry={() => void onRetry(t)}
+                onCancel={() => void onCancel(t)}
+              />
+            ))}
+            {failedTasks.length > 0 && (
+              <div className="space-y-2">
+                <span className="text-xs text-faint">失败任务 {failedTasks.length} 个</span>
+                {failedTasks.map((t) => (
+                  <LibraryTaskRow
+                    key={t.id}
+                    task={t}
+                    onRetry={() => void onRetry(t)}
+                    onCancel={() => void onCancel(t)}
+                  />
+                ))}
+              </div>
+            )}
+          </>
         )}
-        {groups.map((g) => {
-          const expanded = expandedGroups.has(g.key);
-          const seasonText = g.kind !== 'movie' ? `S${String(g.season).padStart(2, '0')}` : '';
-          return (
-            <div key={g.key} className="card overflow-hidden">
-              {/* 组头：整行可点，展开/收起单集任务详情 */}
-              <button
-                type="button"
-                aria-expanded={expanded}
-                aria-label={`${expanded ? '收起' : '展开'}《${g.title}》的单集任务`}
-                className="w-full flex items-start justify-between gap-2 p-3 text-left hover:bg-hover/40 transition-colors"
-                onClick={() => toggleGroup(g.key)}
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm text-content truncate">
-                    {g.title}
-                    {g.year ? ` (${g.year})` : ''}
-                  </p>
-                  <p className="text-xs text-faint">
-                    {LIBRARY_KIND_LABEL[g.kind]}
-                    {seasonText ? ` · ${seasonText}` : ''}
-                    {' · '}
-                    {libraryGroupSummary(g)}
-                    {' · '}共 {g.total} 集
-                  </p>
+
+        {downloadView === 'completed' && ( //xu 20261228 已完成视图
+          <>
+            {completedTasks.length > 0 && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-faint">仅清理任务记录，媒体库文件保留</span>
+                <button
+                  type="button"
+                  className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors disabled:opacity-60"
+                  disabled={clearingDone}
+                  onClick={() => setClearDoneConfirm(true)}
+                >
+                  {clearingDone ? '清空中…' : '清空已完成'}
+                </button>
+              </div>
+            )}
+            {completedTasks.length === 0 && !error && (
+              <div className="py-10 text-center text-sm text-faint">
+                暂无已完成的任务记录。已入库的文件仍在媒体库中，不受清理影响。
+              </div>
+            )}
+            {doneGroups.map((g) => {
+              const expanded = expandedGroups.has(g.key);
+              const seasonText = g.kind !== 'movie' ? `S${String(g.season).padStart(2, '0')}` : '';
+              return (
+                <div key={`done-${g.key}`} className="card overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    aria-label={`${expanded ? '收起' : '展开'}《${g.title}》的单集任务`}
+                    className="w-full flex items-start justify-between gap-2 p-3 text-left hover:bg-hover/40 transition-colors"
+                    onClick={() => toggleGroup(g.key)}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm text-content truncate">
+                        {g.title}
+                        {g.year ? ` (${g.year})` : ''}
+                      </p>
+                      <p className="text-xs text-faint">
+                        {LIBRARY_KIND_LABEL[g.kind]}
+                        {seasonText ? ` · ${seasonText}` : ''}
+                        {' · '}
+                        {libraryGroupSummary(g)}
+                        {' · '}共 {g.total} 集
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                      <span className="text-xs text-faint">{g.progress}%</span>
+                      <Icon
+                        name="chevronDown"
+                        className={cn(
+                          'w-4 h-4 text-faint transition-transform duration-200',
+                          expanded && 'rotate-180'
+                        )}
+                      />
+                    </div>
+                  </button>
+                  {expanded && (
+                    <div className="border-t border-line divide-y divide-line">
+                      {g.tasks.map((t) => (
+                        <LibraryTaskRow
+                          key={t.id}
+                          task={t}
+                          compact
+                          onRetry={() => void onRetry(t)}
+                          onCancel={() => void onPurgeTask(t)}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-2 shrink-0 pt-0.5">
-                  <span className="text-xs text-faint">{g.progress}%</span>
-                  <Icon
-                    name="chevronDown"
-                    className={cn(
-                      'w-4 h-4 text-faint transition-transform duration-200',
-                      expanded && 'rotate-180'
-                    )}
-                  />
-                </div>
-              </button>
-              {/* 组内汇总进度条：进行中或已完成时显示 */}
-              {(g.active > 0 || g.completed === g.total) && (
-                <div className="h-1.5 bg-chip overflow-hidden">
-                  <div
-                    className={`h-full transition-all ${g.failed === 0 && g.active === 0 ? 'bg-emerald-500' : 'bg-accent'}`}
-                    style={{ width: `${Math.max(0, Math.min(100, g.progress))}%` }}
-                  />
-                </div>
-              )}
-              {expanded && (
-                <div className="border-t border-line divide-y divide-line">
-                  {g.tasks.map((t) => (
-                    <LibraryTaskRow
-                      key={t.id}
-                      task={t}
-                      compact
-                      onRetry={() => void onRetry(t)}
-                      onCancel={() => void onCancel(t)}
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
-        {movies.map((t) => (
-          <LibraryTaskRow
-            key={t.id}
-            task={t}
-            onRetry={() => void onRetry(t)}
-            onCancel={() => void onCancel(t)}
-          />
-        ))}
+              );
+            })}
+            {doneMovies.map((t) => (
+              <LibraryTaskRow
+                key={t.id}
+                task={t}
+                onRetry={() => void onRetry(t)}
+                onCancel={() => void onPurgeTask(t)}
+              />
+            ))}
+          </>
+        )}
+
+          </>
+        )}
+
+        {/* xu 20261228 清空已完成前确认：明确只清任务记录、不删媒体库文件 */}
+        <ConfirmDialog //xu 20261228 清空已完成任务二次确认
+          open={clearDoneConfirm}
+          title="清空已完成任务记录"
+          message={`将清理 ${completedTasks.length} 条已完成任务记录，媒体库中已入库的视频文件、海报与 NFO 全部保留，之后仍可在媒体库页观看与播放。`}
+          confirmLabel={clearingDone ? '清空中…' : '清空记录'}
+          danger
+          onConfirm={() => void onClearCompleted()}
+          onCancel={() => setClearDoneConfirm(false)}
+        />
       </div>
     </Drawer>
   );

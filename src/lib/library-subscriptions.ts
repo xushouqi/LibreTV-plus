@@ -23,6 +23,9 @@ import type {
  *       跳过已处理过的集号、任务列表里已存在的集、媒体库目录索引里已有的集 →
  *       剩余新集按 200 集一段调 createLibraryBatch 入队（与手动批量入库同一套校验/水位判断）。
  * 失败只记录在该订阅的 lastError 上，不影响其它订阅；下一次检查自动重试。
+ *
+ * 刷新恢复（20261229）：每轮检查完订阅后，把任务列表里所有 failed 任务（排除「已取消」与
+ * 「任务超时」）自动退回等待队列重试；确定性失败先按片名在配置源中自动换源再重试。
  */
 
 export const SUBSCRIPTION_CHECK_INTERVAL_MS = 60 * 60 * 1000;
@@ -394,17 +397,28 @@ export async function checkSubscription(id: string): Promise<{ subscription: Lib
   }
 }
 
-/** 检查全部订阅（每小时定时 + 启动补检 + 手动「全部检查」）；单条失败不影响其它 */
-export async function checkAllSubscriptions(): Promise<{ checked: number; added: number; failed: number }> {
-  if (!isLibraryEnabled()) return { checked: 0, added: 0, failed: 0 };
+/**
+ * 检查全部订阅（每小时定时 + 启动补检 + 手动「全部检查」）；单条失败不影响其它。
+ * 20261229：订阅检查完成后顺带恢复失败任务——所有 failed 任务（排除已取消/任务超时）自动重试，
+ * 其中确定性失败先尝试自动换源（见 library-source-fallback）。
+ */
+export async function checkAllSubscriptions(): Promise<{
+  checked: number;
+  added: number;
+  failed: number;
+  retried: number; //xu 20261229 本轮自动重试的失败任务数
+  switched: number; //xu 20261229 其中自动换源的任务数
+}> {
+  if (!isLibraryEnabled()) return { checked: 0, added: 0, failed: 0, retried: 0, switched: 0 };
   await ensureSubscriptionsLoaded();
   const state = getState();
-  if (state.checkingAll) return { checked: 0, added: 0, failed: 0 };
-  if (state.subscriptions.length === 0) return { checked: 0, added: 0, failed: 0 };
+  if (state.checkingAll) return { checked: 0, added: 0, failed: 0, retried: 0, switched: 0 };
   state.checkingAll = true;
   let checked = 0;
   let added = 0;
   let failed = 0;
+  let retried = 0;
+  let switched = 0;
   try {
     for (const sub of [...state.subscriptions]) {
       if (state.checkingIds.has(sub.id)) continue;
@@ -425,10 +439,22 @@ export async function checkAllSubscriptions(): Promise<{ checked: number; added:
       }
     }
     await persistSubscriptions();
+    //xu 20261229 订阅检查完再恢复失败任务：动态引入避免与 library-source-fallback 形成静态循环依赖
+    try {
+      const fallback = await import('./library-source-fallback');
+      const r = await fallback.recoverFailedLibraryTasks();
+      retried = r.retried;
+      switched = r.switched;
+    } catch (err) {
+      console.warn(
+        '[LibreTV] 失败任务自动重试异常：',
+        err instanceof Error ? err.message : err
+      );
+    }
   } finally {
     state.checkingAll = false;
   }
-  return { checked, added, failed };
+  return { checked, added, failed, retried, switched };
 }
 
 /** 启动补检：距上次检查超过一个周期的订阅补查一次（新建的订阅 lastCheckedAt 是当下，不会重复查） */

@@ -315,7 +315,14 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
     try {
       const res = await api.libraryCheckSubscriptions();
       const failNote = res.failed > 0 ? `，${res.failed} 个失败` : '';
-      toast(`已检查 ${res.checked} 个订阅，新增 ${res.added} 集${failNote}`, res.failed > 0 ? 'info' : 'success');
+      //xu 20261229 本轮刷新顺带自动重试失败任务（含自动换源），提示里带上数量
+      const retried = res.retried ?? 0;
+      const switched = res.switched ?? 0;
+      const retryNote = retried > 0 ? `，自动重试 ${retried} 个失败任务${switched > 0 ? `（换源 ${switched} 个）` : ''}` : '';
+      toast(
+        `已检查 ${res.checked} 个订阅，新增 ${res.added} 集${failNote}${retryNote}`,
+        res.failed > 0 ? 'info' : 'success'
+      );
       void refresh();
     } catch (err) {
       toast(err instanceof ApiError ? err.message : '检查订阅失败', 'error');
@@ -387,7 +394,7 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
             </div>
           </div>
           <p className="text-xs text-faint leading-relaxed">
-            已订阅的剧集会自动把当前与后续发布的集入库，服务端每小时检查一次。
+            已订阅的剧集会自动把当前与后续发布的集入库，服务端每小时检查一次；{/* xu 20261229 说明刷新时会自动重试失败任务并尝试换源 */}刷新时会自动重试失败的入库任务，源站缺失等确定性失败会自动切换到其它可用源重下。
           </p>
           {subscriptions.length === 0 ? (
             <p className="text-xs text-faint py-1">暂无订阅。在详情页点击「订阅」，或在播放页/详情页的「入库」弹窗里勾选「订阅追更」即可。</p>

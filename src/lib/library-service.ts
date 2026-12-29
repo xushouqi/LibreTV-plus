@@ -442,20 +442,55 @@ async function dropTaskCache(taskId: string): Promise<void> {
   await fsp.rm(path.join(cfg.tmpDir, taskId), { recursive: true, force: true }).catch(() => {});
 }
 
-/** 重试任务：仅终态（failed/completed）可重试，回到等待队列 */
-export async function retryLibraryTask(id: string): Promise<LibraryTask | undefined> {
+/**
+ * 重试任务：仅终态（failed/completed）可重试，回到等待队列。
+ * 传入 `opts.switchSource` 时表示「换源重试」：改写播放地址与来源名，
+ * 旧源的分段缓存不能复用必须先清掉，进度归零从头下载。
+ */
+export async function retryLibraryTask(
+  id: string,
+  opts?: {
+    switchSource?: { url: string; sourceName?: string }; //xu 20261229 支持刷新自动换源后重试
+    keepTriedSources?: boolean; //xu 20261229 刷新自动重试时保留已尝试来源记录，手动重试则重置
+  }
+): Promise<LibraryTask | undefined> {
   await ensureLibraryLoaded();
   const task = getState().tasks.find((t) => t.id === id);
   if (!task) return undefined;
   if (task.status !== 'failed' && task.status !== 'completed') return task;
-  // 已完成的重新入库（如换源）：旧分段缓存不能复用，先清掉
-  if (task.status === 'completed') await dropTaskCache(task.id);
+  //xu 20261229 换源：旧源的分段缓存分片来自旧来源，不能拿去续传
+  const nextSourceName = opts?.switchSource?.sourceName?.trim();
+  if (opts?.switchSource) {
+    await dropTaskCache(task.id);
+    //xu 20261229 把原来源与新来源都记入已尝试集合，避免下次刷新在几个源之间来回切
+    const tried = new Set(task.triedSources ?? []);
+    if (task.meta?.sourceName) tried.add(task.meta.sourceName);
+    if (nextSourceName) tried.add(nextSourceName);
+    task.triedSources = Array.from(tried);
+    task.url = opts.switchSource.url;
+    if (nextSourceName) {
+      task.meta = { ...(task.meta || {}), sourceName: nextSourceName };
+    }
+    task.segmentsDone = 0;
+    task.segmentsTotal = 0;
+    task.progress = 0;
+  } else if (task.status === 'completed') {
+    // 已完成的重新入库（如换源）：旧分段缓存不能复用，先清掉
+    await dropTaskCache(task.id);
+  }
+  //xu 20261229 手动重试（非刷新自动重试）清空已尝试来源与换源搜索冷却，重新允许尝试所有来源
+  if (!opts?.keepTriedSources && !opts?.switchSource) {
+    task.triedSources = undefined;
+    task.fallbackSearchAt = undefined;
+  }
   // 分片级续传：保留 segmentsDone/segmentsTotal（进度按已缓存分片恢复）
   task.status = 'waiting';
   task.progress =
-    task.segmentsTotal > 0 && task.segmentsDone > 0
-      ? Math.min(99, Math.round((task.segmentsDone / task.segmentsTotal) * 100))
-      : 0;
+    opts?.switchSource
+      ? 0 //xu 20261229 换源必须从 0 开始
+      : task.segmentsTotal > 0 && task.segmentsDone > 0
+        ? Math.min(99, Math.round((task.segmentsDone / task.segmentsTotal) * 100))
+        : 0;
   task.error = undefined;
   task.outputPath = undefined;
   task.jellyfinNotified = undefined;
@@ -843,6 +878,8 @@ async function runTask(task: LibraryTask, ctrl: AbortController, cfg: LibraryCon
     // 成功即结束本段自动重试流程：清掉重试计数与退避时间戳
     task.autoRetries = undefined;
     task.nextRetryAt = undefined;
+    task.triedSources = undefined; //xu 20261229 成功后清空已尝试来源记录
+    task.fallbackSearchAt = undefined; //xu 20261229 成功后清空换源搜索冷却
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
     task.durationSeconds = Math.round(result.durationSeconds || 0) || undefined;

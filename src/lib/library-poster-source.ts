@@ -87,7 +87,7 @@ function stripSequelNumber(normalized: string): string {
  *     → 90（必须年份一致，否则宁可不出图也不认错片子）；
  *   - 年份一致 +10，类型与条目类型相符 +5。
  */
-function scoreTitle(
+export function scoreTitle( //xu 20261229 导出供自动换源复用同一套片名匹配打分
   name: string,
   targetNormalized: string,
   year: string | undefined,

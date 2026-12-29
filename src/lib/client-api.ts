@@ -422,11 +422,14 @@ export const api = {
       { method: 'POST' }
     ),
 
-  /** 立即检查全部订阅 */
+  /** 立即检查全部订阅（20261229 起顺带自动重试失败任务，retried/switched 为本轮重试/换源数） */
   libraryCheckSubscriptions: () =>
-    request<{ checked: number; added: number; failed: number }>('/api/library/subscriptions/check', {
-      method: 'POST',
-    }),
+    request<{ checked: number; added: number; failed: number; retried?: number; switched?: number }>(
+      '/api/library/subscriptions/check',
+      {
+        method: 'POST',
+      }
+    ),
 
   /** —— 服务端预置源（热更新，对所有访问者生效） —— */
 

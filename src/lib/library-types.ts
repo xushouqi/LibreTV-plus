@@ -90,6 +90,10 @@ export interface LibraryTask {
    * 到期后自动恢复为普通等待任务继续下载（分片缓存保留，可断点续传）。
    */
   nextRetryAt?: number;
+  //xu 20261229 刷新自动换源时已经尝试过的来源名称（避免在同几个源之间来回切换；手动重试/成功后清空）
+  triedSources?: string[];
+  //xu 20261229 上次自动换源搜索的时间戳（搜索无结果的任务在冷却期内不再重复打上游）
+  fallbackSearchAt?: number;
 }
 
 export interface LibrarySourceMeta {

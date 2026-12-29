@@ -163,6 +163,45 @@ export function buildLibraryWatchUrl(params: LibraryWatchParams): string {
   return `/watch?${sp.toString()}`;
 }
 
+/**
+ * 库内播放：在 browse 列表里按当前文件地址找到所属条目（找不到返回 null）。
+ * 库内播放的 URL 不携带条目 id，只能靠「当前集的文件地址」反查所属剧集。
+ */
+export function findLibraryBrowseItemByEpisodeUrl<T extends { episodes: Array<{ url: string }> }>(
+  items: T[],
+  url: string | undefined
+): T | null {
+  if (!url) return null;
+  return (items || []).find((it) => it.episodes.some((ep) => ep.url === url)) ?? null;
+}
+
+/**
+ * 库内播放：确定当前集下标。
+ * - 有合法的 index 参数时以它为准（/library 跳转与播放页换集都会同步写 index）；
+ * - 缺 index 参数或越界时，按当前文件地址在该条目里定位；
+ * - 都找不到时夹到有效范围。
+ */
+export function resolveLibraryEpisodeIndex(
+  episodes: Array<{ url: string }>,
+  params: { url?: string; index?: number; hasIndex?: boolean }
+): number {
+  const list = episodes || [];
+  if (list.length === 0) return 0;
+  const max = list.length - 1;
+  const clamp = (n: number) => Math.min(Math.max(Math.trunc(n), 0), max);
+  if (params.hasIndex && typeof params.index === 'number' && Number.isFinite(params.index)) {
+    return clamp(params.index);
+  }
+  if (params.url) {
+    const hit = list.findIndex((ep) => ep.url === params.url);
+    if (hit >= 0) return hit;
+  }
+  if (typeof params.index === 'number' && Number.isFinite(params.index)) {
+    return clamp(params.index);
+  }
+  return 0;
+}
+
 /** 库内播放页展示标题：剧集/综艺多集时拼「第N集」 */
 export function libraryPlaybackTitle(
   title: string,

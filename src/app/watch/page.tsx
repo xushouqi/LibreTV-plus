@@ -33,7 +33,12 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { isDirectMediaUrl } from '@/lib/library-match';
-import { LIBRARY_PLAYBACK_SOURCE_KEY } from '@/lib/library-browse-client';
+import {
+  LIBRARY_PLAYBACK_SOURCE_KEY,
+  findLibraryBrowseItemByEpisodeUrl,
+  normalizeLibraryBrowseResponse,
+  resolveLibraryEpisodeIndex,
+} from '@/lib/library-browse-client';
 import type { AuthStatusResponse } from '@/lib/types';
 import { qualityKey } from '@/lib/quality';
 import {
@@ -75,8 +80,10 @@ function WatchContent() {
     searchParams.get('url') || (isLibrarySource && /^\/api\/library\/file\?/.test(vodId) ? vodId : '');
   const titleParam = searchParams.get('title') || '';
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
-  /** 库内播放的当前集号（1 起，来自 /library 传的 ep 参数） */
-  const libraryEpisode = parseInt(searchParams.get('ep') || '1', 10) || 1;
+  /** URL 是否显式带了 index 参数（缺省时库内播放按文件地址反查当前集下标） */
+  const hasIndexParam = searchParams.has('index');
+  /** 库内播放的当前集号兜底（1 起，来自 /library 传的 ep 参数；条目不在 browse 列表时用） */
+  const libraryEpisodeParam = parseInt(searchParams.get('ep') || '1', 10) || 1;
 
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
@@ -135,24 +142,64 @@ function WatchContent() {
     staleTime: 5 * 60_000,
   });
 
-  const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
-  const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
-  /** 页面标题：剧集/综艺多集时拼「第N集」（库内播放用 URL 里的 ep） */
+  // —— 媒体库内播放：从 /api/library/browse 取回所属条目的完整剧集列表 ——
+  // 库内播放没有点播详情（detailQuery 被禁用），集列表只能来自媒体库浏览索引；
+  // 没有这份列表时 episodes 恒为空，播放器上的上一集/下一集永远不会可用。
+  // queryKey 与 /library 页一致，从媒体库页跳过来时直接复用缓存，不额外发请求。
+  const libraryBrowseQuery = useQuery({
+    queryKey: ['library-browse'],
+    queryFn: ({ signal }) => api.libraryBrowse(signal),
+    enabled: Boolean(verified && isLibrarySource && (vodId || directUrl)),
+    staleTime: 15_000,
+    select: normalizeLibraryBrowseResponse,
+  });
+  const libraryBrowseItems = useMemo(() => libraryBrowseQuery.data?.items ?? [], [libraryBrowseQuery.data]);
+  const libraryItem = useMemo(
+    () => (isLibrarySource ? findLibraryBrowseItemByEpisodeUrl(libraryBrowseItems, directUrl) : null),
+    [isLibrarySource, libraryBrowseItems, directUrl]
+  );
+  const libraryBrowseEpisodes = useMemo(() => libraryItem?.episodes ?? [], [libraryItem]);
+
+  const episodes = useMemo(
+    () => (isLibrarySource ? libraryBrowseEpisodes.map((ep) => ep.url) : detailQuery.data?.episodes ?? []),
+    [isLibrarySource, libraryBrowseEpisodes, detailQuery.data]
+  );
+  const episodesLoading = isLibrarySource ? libraryBrowseQuery.isLoading : detailQuery.isLoading;
+  const videoTitle = titleParam || libraryItem?.title || detailQuery.data?.videoInfo?.title || '未知视频';
+
+  /** 当前集在剧集列表中的下标：库内播放优先用 URL 的 index，缺失/越界时按文件地址反查 */
+  const currentIndex = useMemo(() => {
+    if (isLibrarySource) {
+      // 列表还没回来时先用 URL 的 index，避免进度恢复用错集的下标
+      if (libraryBrowseEpisodes.length === 0) return Math.max(indexParam, 0);
+      return resolveLibraryEpisodeIndex(libraryBrowseEpisodes, {
+        url: directUrl,
+        index: indexParam,
+        hasIndex: hasIndexParam,
+      });
+    }
+    if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
+    return indexParam;
+  }, [isLibrarySource, libraryBrowseEpisodes, directUrl, indexParam, hasIndexParam, episodes.length]);
+
+  /** 库内播放当前集的真实集号（1 起；电影为 1） */
+  const libraryEpisode = libraryBrowseEpisodes[currentIndex]?.episode ?? libraryEpisodeParam;
+
+  /** 页面标题：剧集/综艺多集时拼「第N集」（库内播放按当前集的真实集号） */
   const displayTitle = isLibrarySource && libraryEpisode > 1 ? `${videoTitle} 第${libraryEpisode}集` : videoTitle;
 
-  // 当前播放地址：优先取剧集列表中的当前集，其次直连 URL 参数
+  // 当前播放地址：库内播放取剧集列表里的当前集（列表未就绪时退回 URL 里的文件地址）；
+  // 其它模式优先取剧集列表中的当前集，其次直连 URL 参数
   const currentUrl = useMemo(() => {
+    if (isLibrarySource) {
+      return libraryBrowseEpisodes[currentIndex]?.url || directUrl;
+    }
     if (episodes.length > 0) {
       const idx = Math.min(Math.max(indexParam, 0), episodes.length - 1);
       return episodes[idx] || directUrl;
     }
     return directUrl;
-  }, [episodes, indexParam, directUrl]);
-
-  const currentIndex = useMemo(() => {
-    if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
-    return indexParam;
-  }, [episodes, indexParam]);
+  }, [isLibrarySource, libraryBrowseEpisodes, currentIndex, directUrl, episodes, indexParam]);
 
   // —— 媒体库缓存（已入库的集视为缓存，播放时自动优先调用） ——
   // 服务端是否启用入库：与全站共用 /api/status 缓存，不额外发请求
@@ -255,10 +302,16 @@ function WatchContent() {
       const sp = new URLSearchParams(searchParams.toString());
       sp.set('index', String(index));
       sp.set('url', episodes[index] || directUrl);
+      // 库内播放换集时同步真实集号（标题用）；id 保持进入该剧时的文件地址不变，
+      // 这样整部剧在观看历史里仍是一条记录、进度按集下标分别记录
+      if (isLibrarySource) {
+        const ep = libraryBrowseEpisodes[index];
+        if (ep) sp.set('ep', String(ep.episode));
+      }
       sp.delete('position');
       router.replace(`/watch?${sp.toString()}`, { scroll: false });
     },
-    [router, searchParams, episodes, directUrl]
+    [router, searchParams, episodes, directUrl, isLibrarySource, libraryBrowseEpisodes]
   );
 
   // 进度恢复优先级：URL position 参数 > IndexedDB 记录
@@ -410,7 +463,8 @@ function WatchContent() {
             <h1 className="text-sm font-medium text-content truncate">{displayTitle}</h1>
             <p className="text-xs text-faint">
               {source.name}
-              {episodes.length > 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
+              {episodes.length > 0 &&
+                ` · 第 ${isLibrarySource ? libraryEpisode : currentIndex + 1}/${episodes.length} 集`}
               {showLibraryBadge && (
                 <span className="ml-1.5 inline-flex items-center rounded bg-success/15 px-1.5 py-px text-[10px] text-success align-middle" title="正在播放媒体库里的本地文件">
                   媒体库缓存
@@ -467,7 +521,7 @@ function WatchContent() {
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
           <div>
             <div ref={playerFrameRef} className="aspect-video bg-black rounded-lg overflow-hidden">
-              {(currentUrl || playbackUrl) && !waitLibrary ? (
+              {((currentUrl || playbackUrl) && !waitLibrary) ? (
                 <PlayerShell
                   url={playbackUrl}
                   fallbackUrl={isLibraryPlayback ? currentUrl : undefined}
@@ -513,6 +567,10 @@ function WatchContent() {
                     });
                   }}
                 />
+              ) : isLibrarySource && libraryBrowseQuery.isLoading ? (
+                <div className="w-full h-full flex items-center justify-center">
+                  <Spinner size="lg" />
+                </div>
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
                   {detailQuery.isLoading || waitLibrary ? (
@@ -536,6 +594,25 @@ function WatchContent() {
                   <Icon name="archive" className="w-3.5 h-3.5" />
                   正在播放媒体库缓存
                 </span>
+              )}
+              {/* 库内播放也能切集：集列表来自 /api/library/browse（单集电影时按钮禁用） */}
+              {isLibrarySource && episodes.length > 0 && (
+                <>
+                  <button
+                    className="btn-ghost btn-sm"
+                    disabled={currentIndex <= 0}
+                    onClick={() => goEpisode(currentIndex - 1)}
+                  >
+                    上一集
+                  </button>
+                  <button
+                    className="btn-ghost btn-sm"
+                    disabled={currentIndex >= episodes.length - 1}
+                    onClick={() => goEpisode(currentIndex + 1)}
+                  >
+                    下一集
+                  </button>
+                </>
               )}
               {!isLibrarySource && (
                 <>
@@ -631,10 +708,14 @@ function WatchContent() {
               )}
             </div>
             {episodes.length === 0 ? (
-              detailQuery.isLoading ? (
+              episodesLoading ? (
                 <LoadingState />
+              ) : isLibrarySource ? (
+                <EmptyState variant="plain" title="媒体库中没有这部剧的剧集列表" />
+              ) : detailQuery.isError ? (
+                <EmptyState variant="plain" title="获取剧集失败" />
               ) : (
-                <EmptyState variant="plain" title={detailQuery.isError ? '获取剧集失败' : '暂无剧集信息'} />
+                <EmptyState variant="plain" title="暂无剧集信息" />
               )
             ) : (
               <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-4 gap-1.5 max-h-[65vh] overflow-y-auto scrollbar-thin pr-1">
@@ -642,6 +723,11 @@ function WatchContent() {
                   <EpisodeButton
                     key={realIndex}
                     index={realIndex}
+                    label={
+                      isLibrarySource
+                        ? String(libraryBrowseEpisodes[realIndex]?.episode ?? realIndex + 1)
+                        : undefined
+                    }
                     active={realIndex === currentIndex}
                     cached={libraryCachedSet.has(realIndex)}
                     onClick={() => goEpisode(realIndex)}
@@ -695,11 +781,14 @@ function WatchContent() {
 /** 集数按钮：激活时自动滚动进可视区（长剧列表） */
 function EpisodeButton({
   index,
+  label,
   active,
   cached,
   onClick,
 }: {
   index: number;
+  /** 按钮文案：默认按下标显示；媒体库内播放入口传真实集号（集号可能不连续） */
+  label?: string;
   active: boolean;
   /** 该集已入库（媒体库有缓存，播放时自动命中） */
   cached?: boolean;
@@ -718,7 +807,7 @@ function EpisodeButton({
       onClick={onClick}
       title={cached ? `第 ${index + 1} 集（已入库，播放时自动使用媒体库缓存）` : undefined}
     >
-      {index + 1}
+      {label ?? index + 1}
       {cached && (
         <span
           className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-success"

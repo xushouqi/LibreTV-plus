@@ -5,11 +5,13 @@ import {
   countLibraryBrowseByKind,
   describeEpisodeNumbers,
   filterLibraryBrowseItems,
+  findLibraryBrowseItemByEpisodeUrl,
   formatEpisodeDuration,
   formatLibrarySize,
   isLibraryLocalPosterUrl,
   libraryPlaybackTitle,
   normalizeLibraryBrowseResponse,
+  resolveLibraryEpisodeIndex,
   sortLibraryBrowseItems,
   type LibraryBrowseFilterKind,
 } from './library-browse-client';
@@ -198,6 +200,40 @@ describe('libraryPlaybackTitle', () => {
     expect(libraryPlaybackTitle('两京十五日', 'tv', 1)).toBe('两京十五日');
     expect(libraryPlaybackTitle('盗梦空间', 'movie', 1)).toBe('盗梦空间');
     expect(libraryPlaybackTitle('盗梦空间', undefined, 2)).toBe('盗梦空间');
+  });
+});
+
+describe('findLibraryBrowseItemByEpisodeUrl', () => {
+  it('按当前集的文件地址反查所属条目', () => {
+    const items = [MOVIE, TV, VARIETY];
+    expect(findLibraryBrowseItemByEpisodeUrl(items, TV.episodes[2].url)?.id).toBe(TV.id);
+    expect(findLibraryBrowseItemByEpisodeUrl(items, MOVIE.episodes[0].url)?.id).toBe(MOVIE.id);
+    expect(findLibraryBrowseItemByEpisodeUrl(items, '/api/library/file?path=不存在')).toBeNull();
+    expect(findLibraryBrowseItemByEpisodeUrl(items, undefined)).toBeNull();
+    expect(findLibraryBrowseItemByEpisodeUrl([], TV.episodes[0].url)).toBeNull();
+  });
+});
+
+describe('resolveLibraryEpisodeIndex', () => {
+  const episodes = TV.episodes; // 集号 1/2/3/5，共 4 个下标
+
+  it('显式 index 合法时以它为准（即使 url 指向别集）', () => {
+    expect(resolveLibraryEpisodeIndex(episodes, { url: episodes[0].url, index: 2, hasIndex: true })).toBe(2);
+    expect(resolveLibraryEpisodeIndex(episodes, { index: 0, hasIndex: true })).toBe(0);
+  });
+
+  it('缺 index 或 index 越界时按文件地址定位', () => {
+    expect(resolveLibraryEpisodeIndex(episodes, { url: episodes[2].url, hasIndex: false })).toBe(2);
+    expect(resolveLibraryEpisodeIndex(episodes, { url: episodes[1].url, index: 0, hasIndex: false })).toBe(1);
+    // 越界的显式 index 会被夹到末尾，不会按 url 反查（换集后 URL 的 index 与 url 始终同步）
+    expect(resolveLibraryEpisodeIndex(episodes, { url: episodes[0].url, index: 99, hasIndex: true })).toBe(3);
+    expect(resolveLibraryEpisodeIndex(episodes, { index: -3, hasIndex: true })).toBe(0);
+  });
+
+  it('空白/越界容错', () => {
+    expect(resolveLibraryEpisodeIndex([], { url: 'x', index: 2, hasIndex: true })).toBe(0);
+    expect(resolveLibraryEpisodeIndex(episodes, { url: '不存在', index: 1, hasIndex: false })).toBe(1);
+    expect(resolveLibraryEpisodeIndex(episodes, { url: '不存在' })).toBe(0);
   });
 });
 

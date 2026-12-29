@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { useAppStore } from '@/lib/store';
@@ -13,9 +14,53 @@ import {
   type DoubanCategoryType,
 } from '@/lib/douban-categories';
 import { mergeRecommendationPages, nextRecommendationOffset, RECOMMEND_PAGE_SIZE } from '@/lib/recommendation-pages';
+import {
+  doubanSelectionParams,
+  homeUrlWithParams,
+  hotListParams,
+  resolveDoubanSelection,
+  resolveHotListId,
+  resolveWeekday,
+  weekdayParams,
+} from '@/lib/recommend-selection';
 import { DoubanCard } from './video-card';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+/** 推荐区可能写入首页地址的查询参数，切换时统一清理，互不残留 */
+const RECOMMEND_QUERY_KEYS = ['type', 'tag', 'cat', 'weekday', 'list'] as const;
+
+/**
+ * 推荐区选中状态 → 首页 URL（router.replace，不新增历史记录，也不触发滚动）。
+ *
+ * 从推荐卡片点进搜索结果（/?s=…）后推荐区会卸载，浏览器返回时若只靠组件内部
+ * state 会退回默认的「电影 / 热门」。选中状态写进地址后，返回 / 刷新都会带着
+ * 同样的查询参数回来，组件挂载时从地址还原即可。
+ */
+function useRecommendQuerySync(next: Record<string, string>, enabled = true) {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const nextKey = RECOMMEND_QUERY_KEYS.map((k) => `${k}=${next[k] ?? ''}`).join('&');
+  const currentKey = RECOMMEND_QUERY_KEYS.map((k) => `${k}=${searchParams.get(k) ?? ''}`).join('&');
+  // next 每次渲染都是新对象：放进 ref，effect 只依赖序列化后的键，避免无效重复执行
+  const nextRef = useRef(next);
+  nextRef.current = next;
+  useEffect(() => {
+    if (!enabled) return;
+    // 地址已经与目标一致就不再跳转，避免挂载后多余的 router.replace
+    if (currentKey === nextKey) return;
+    const merged: Record<string, string> = {};
+    // 保留地址里与推荐区无关的参数，只覆盖推荐区自己的几个
+    searchParams.forEach((value, key) => {
+      if (!(RECOMMEND_QUERY_KEYS as readonly string[]).includes(key)) merged[key] = value;
+    });
+    for (const key of RECOMMEND_QUERY_KEYS) {
+      const value = nextRef.current[key];
+      if (value) merged[key] = value;
+    }
+    router.replace(homeUrlWithParams(merged), { scroll: false });
+  }, [router, searchParams, currentKey, nextKey, enabled]);
+}
 
 /** 首页推荐区：数据源由设置决定（豆瓣热门 / Bangumi 新番放送 / 影视热榜），二选一展示 */
 export function RecommendSection({ onPick }: { onPick: (title: string) => void }) {
@@ -33,31 +78,53 @@ export function RecommendSection({ onPick }: { onPick: (title: string) => void }
  * 设置里配置了自定义栏目时改为按栏目切换。
  * 首批 50 条，滚动接近列表末尾时获取下一批真实数据；分类之间隔离缓存。
  * 空页/完全重复页停止；下一页失败时保留现有卡片，用户可以重试。
+ *
+ * 选中的栏目/标签由首页 URL 驱动（type/tag/cat），浏览器返回或刷新后仍保持原样。
  */
 function DoubanView({ onPick }: { onPick: (title: string) => void }) {
   const rawCategories = useAppStore((s) => s.doubanCategories);
   // 编辑中的空名称/空标签条目不会进入首页；填完即自动生效
   const categories = useMemo(() => normalizeDoubanCategories(rawCategories), [rawCategories]);
   const custom = categories.length > 0;
-  const first = categories[0];
-  const [activeId, setActiveId] = useState<string | null>(first?.id ?? null);
-  const [type, setType] = useState<DoubanCategoryType>(first?.type ?? 'movie');
-  const [tag, setTag] = useState(first?.tag ?? '热门');
+  const searchParams = useSearchParams();
+  const [initialSelection] = useState(() =>
+    resolveDoubanSelection(
+      {
+        type: searchParams.get('type'),
+        tag: searchParams.get('tag'),
+        cat: searchParams.get('cat'),
+      },
+      categories
+    )
+  );
+  const [activeId, setActiveId] = useState<string | null>(initialSelection.activeId);
+  const [type, setType] = useState(initialSelection.type);
+  const [tag, setTag] = useState(initialSelection.tag);
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
-  // 设置里增删/重排栏目后，保证当前选中项仍然有效（失效则回到第一个）
+  // 设置里增删/重排栏目后，保证当前选中项仍然有效：
+  // 优先按 URL 的 cat 恢复（store 持久化在挂载后才恢复，此时 categories 才出现），
+  // URL 里没有或已失效则回到第一个栏目
   useEffect(() => {
     if (!custom) {
       if (activeId !== null) setActiveId(null);
       return;
     }
     if (!categories.some((c) => c.id === activeId)) {
-      const next = categories[0];
-      setActiveId(next.id);
+      const next = resolveDoubanSelection({ cat: searchParams.get('cat') }, categories);
+      setActiveId(next.activeId);
       setType(next.type);
       setTag(next.tag);
     }
-  }, [custom, categories, activeId]);
+  }, [custom, categories, activeId, searchParams]);
+
+  // 选中状态 → URL：切栏目/标签后更新地址，浏览器返回/刷新可恢复。
+  // 自定义栏目由 zustand 持久化恢复（挂载后才完成），在这之前 categories 为空：
+  // 若地址里带着自定义栏目的 cat 参数，先不要写回，否则会把 cat 抹掉导致返回后回不到原栏目。
+  const urlParams = doubanSelectionParams({ type, tag, activeId }, custom);
+  // 自定义模式下选中第一个栏目即默认状态，不写入参数保持地址干净
+  if (custom && activeId === categories[0]?.id) delete urlParams.cat;
+  useRecommendQuerySync(urlParams, custom || !searchParams.get('cat'));
 
   const query = useInfiniteQuery({
     queryKey: ['douban-scroll', type, tag, RECOMMEND_PAGE_SIZE],
@@ -183,9 +250,11 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
   );
 }
 
-/** Bangumi 每日放送：星期筛选，一次拉全量无分页 */
+/** Bangumi 每日放送：星期筛选（同步到 URL 的 weekday 参数），一次拉全量无分页 */
 function BangumiView({ onPick }: { onPick: (title: string) => void }) {
-  const [weekday, setWeekday] = useState<number | 'all'>('all');
+  const searchParams = useSearchParams();
+  const [weekday, setWeekday] = useState<number | 'all'>(() => resolveWeekday(searchParams.get('weekday')));
+  useRecommendQuerySync(weekdayParams(weekday));
 
   const query = useQuery({
     queryKey: ['bangumi-calendar'],
@@ -236,9 +305,12 @@ const HOT_LISTS = [
   { id: 'baidu_teleplay', label: '百度热播剧' },
 ];
 
-/** 影视热榜（60s API）：豆瓣五个周榜 + 百度热播剧，chips 切换 */
+/** 影视热榜（60s API）：豆瓣五个周榜 + 百度热播剧，chips 切换（同步到 URL 的 list 参数） */
 function HotListView({ onPick }: { onPick: (title: string) => void }) {
-  const [listId, setListId] = useState(HOT_LISTS[0].id);
+  const searchParams = useSearchParams();
+  const listIds = useMemo(() => HOT_LISTS.map((l) => l.id), []);
+  const [listId, setListId] = useState(() => resolveHotListId(searchParams.get('list'), listIds));
+  useRecommendQuerySync(hotListParams(listId, listIds));
 
   const query = useQuery({
     queryKey: ['hot-list', listId],

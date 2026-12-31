@@ -45,6 +45,16 @@ export interface LibraryStatus {
   jellyfin: { configured: boolean; url: string; ok?: boolean; error?: string };
   /** 自动补海报是否开启（后台巡检发现缺封面自动补齐；可在入库面板开关） */
   autoPosterFill?: boolean;
+  /** 方案 C 按需转码状态（并发/队列/缓存占用；服务端启用媒体库时返回） */
+  transcode?: {
+    concurrency: number;
+    running: number;
+    queued: number;
+    activeFiles: number;
+    cacheBytes: number;
+    cacheLimitBytes: number;
+    files: Array<{ path: string; segments: number; lastAccessAt: number }>;
+  };
 }
 
 /** 存量文件「重建播放索引」进度（GET/POST/DELETE /api/library/reindex） */

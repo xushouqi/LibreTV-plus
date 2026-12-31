@@ -10,6 +10,7 @@ import {
   formatEpisodeDuration,
   formatLibrarySize,
   isLibraryLocalPosterUrl,
+  isSameLibraryPlaybackUrl,
   libraryPlaybackTitle,
   normalizeLibraryBrowseResponse,
   normalizeSubscriptionTitle,
@@ -263,6 +264,52 @@ describe('findLibraryBrowseItemByEpisodeUrl', () => {
     expect(findLibraryBrowseItemByEpisodeUrl(items, '/api/library/file?path=不存在')).toBeNull();
     expect(findLibraryBrowseItemByEpisodeUrl(items, undefined)).toBeNull();
     expect(findLibraryBrowseItemByEpisodeUrl([], TV.episodes[0].url)).toBeNull();
+  });
+
+  it('方案 C：转码 m3u8 地址带 exp/sig 也能按 path 反查到同一条目', () => {
+    const transcoded = item({
+      ...TV,
+      episodes: [
+        {
+          ...TV.episodes[0],
+          url:
+            '/api/library/transcode.m3u8?path=' +
+            encodeURIComponent('tv/两京十五日 (2026)/Season 01/两京十五日 (2026) - S01E01.mkv') +
+            '&exp=1700000000000&sig=abc',
+        },
+        ...TV.episodes.slice(1),
+      ],
+    });
+    const items = [MOVIE, transcoded, VARIETY];
+    const signedUrl = transcoded.episodes[0].url;
+    const otherSig =
+      '/api/library/transcode.m3u8?path=' +
+      encodeURIComponent('tv/两京十五日 (2026)/Season 01/两京十五日 (2026) - S01E01.mkv') +
+      '&exp=1700000999999&sig=xyz';
+    expect(findLibraryBrowseItemByEpisodeUrl(items, signedUrl)?.id).toBe(transcoded.id);
+    expect(findLibraryBrowseItemByEpisodeUrl(items, otherSig)?.id).toBe(transcoded.id);
+    expect(resolveLibraryEpisodeIndex(transcoded.episodes, { url: otherSig, hasIndex: false })).toBe(0);
+    // 不同 path 不误判
+    expect(
+      findLibraryBrowseItemByEpisodeUrl(
+        items,
+        '/api/library/transcode.m3u8?path=' + encodeURIComponent('tv/别剧/S01E01.mkv') + '&exp=1&sig=x'
+      )
+    ).toBeNull();
+  });
+
+  it('isSameLibraryPlaybackUrl：直连与转码地址按 path 等价，非媒体库地址退回全等', () => {
+    expect(
+      isSameLibraryPlaybackUrl(
+        '/api/library/file?path=' + encodeURIComponent('tv/a/S01E01.mkv'),
+        '/api/library/transcode.m3u8?path=' + encodeURIComponent('tv/a/S01E01.mkv') + '&exp=1&sig=x'
+      )
+    ).toBe(true);
+    expect(isSameLibraryPlaybackUrl('/api/library/file?path=a.mp4', '/api/library/file?path=a.mp4')).toBe(true);
+    expect(isSameLibraryPlaybackUrl('/api/library/file?path=a.mp4', '/api/library/file?path=b.mp4')).toBe(false);
+    expect(isSameLibraryPlaybackUrl('https://cdn/a.m3u8', 'https://cdn/a.m3u8')).toBe(true);
+    expect(isSameLibraryPlaybackUrl('https://cdn/a.m3u8', 'https://cdn/b.m3u8')).toBe(false);
+    expect(isSameLibraryPlaybackUrl(undefined, 'x')).toBe(false);
   });
 });
 

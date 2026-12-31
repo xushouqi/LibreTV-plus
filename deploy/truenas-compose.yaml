@@ -5,9 +5,9 @@
 #   2) /mnt/nas/media/variety 目录（属主 568:568，ACL 继承同 movies/tv）
 #   3) Jellyfin 后台生成 API Key，填入 JELLYFIN_API_KEY
 #   4) 镜像（二选一）：
-#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.28（amd64+arm64，可匿名拉取），
+#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.29（amd64+arm64，可匿名拉取），
 #        即下方 image 默认值，NAS 上只需 sudo docker pull；
-#      - 或本地构建 docker build -t libretv-nas:2.25.28 . 后把 image 改回 libretv-nas:2.25.28。
+#      - 或本地构建 docker build -t libretv-nas:2.25.29 . 后把 image 改回 libretv-nas:2.25.29。
 #   ⚠️ 若 NAS 上 curl/docker pull 报 DNS 解析失败，先修 /etc/resolv.conf 的旧 IPv6 DNS
 #      （见操作单 §1.0：2408:820c:3448:cb40::1 已随前缀轮换失效，改为 223.5.5.5）。
 #
@@ -16,19 +16,25 @@
 #     Jellyfin 侧路径前缀同为 /media，故 LIBRARY_JELLYFIN_ROOT=/media。
 #   - 临时目录用 /media/.libretv-tmp（与最终目录同卷）保证 rename 原子。
 #   - 容器以 568:568（TrueNAS apps 用户）运行，与宿主目录属主一致，无需改 ACL。
-#   - 内存上限 768MB：8GB NAS 上 Jellyfin 限 4GB、Nextcloud 3GB，需留余量。
+#   - 内存上限 2GB（原 768MB，方案 C 起上调）：8GB NAS 上 Jellyfin 限 4GB、Nextcloud 3GB，需留余量。
+#   - devices /dev/dri：Intel 核显渲染节点（为后续硬编预留）。若 NAS 上不存在 /dev/dri（i915 未加载），
+#     compose 启动会报错，先确认 `ls -l /dev/dri` 再决定是否保留这两行。
 
 services:
   libretv:
-    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.28
-    image: ghcr.io/xushouqi/libretv-plus:2.25.28
+    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.29（发版时同步新 tag）
+    image: ghcr.io/xushouqi/libretv-plus:2.25.29
     container_name: libretv
     restart: unless-stopped
     user: "568:568"
     ports:
       - "30080:8080"
-    mem_limit: 768m
-    memswap_limit: 768m
+    # 20261231 方案 C 按需转码：2GB（ffmpeg 单路转码约需 300-500MB，768MB 会被 OOM）
+    mem_limit: 2g
+    memswap_limit: 2g
+    # 20261231 方案 C 按需转码：透传 Intel 核显渲染节点（后续可用 vaapi/qsv 硬编加速；当前 CPU 转码不强制依赖）
+    devices:
+      - /dev/dri:/dev/dri
     environment:
       # —— 访问密码（沿用云端旧服务的密码，APK 与用户不用改）——
       - PASSWORD=906906
@@ -55,6 +61,15 @@ services:
       - LIBRARY_AUTO_RETRY_DELAYS=15,60,300
       # LibreTV 容器内 /media 与 Jellyfin 容器内 /media 前缀一致
       - LIBRARY_JELLYFIN_ROOT=/media
+      # —— 方案 C 按需转码（20261231）：HEVC/MKV 等不能被浏览器/安卓直连的媒体按 HLS 分片实时转码 ——
+      # 同时运行的 ffmpeg 路数（1-4，默认 1；i5-4590 四核 1080p 约 2-3.7x 实时，1 路足够）
+      - LIBRARY_TRANSCODE_CONCURRENCY=1
+      # 单文件空闲回收（秒，默认 60）：无人访问 60 秒后清掉该文件的转码分片缓存
+      - LIBRARY_TRANSCODE_IDLE_SEC=60
+      # 转码缓存磁盘上限（GB，默认 4）；超过后按最久未访问清理
+      - LIBRARY_TRANSCODE_CACHE_GB=4
+      # 分片时长（秒，2-10，默认 4）；一般无需调整
+      - LIBRARY_TRANSCODE_SEGMENT_SECONDS=4
       # Jellyfin 12.4：内网直连（同一台 NAS 的 30013 端口）
       - JELLYFIN_URL=http://192.168.1.78:30013
       - JELLYFIN_API_KEY=REPLACE_WITH_JELLYFIN_API_KEY

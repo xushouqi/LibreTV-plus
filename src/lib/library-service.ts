@@ -18,6 +18,8 @@ import { notifyJellyfinUpdate, testJellyfinConnection } from './jellyfin';
 import { fetchWithSafeRedirects } from './fetch-utils';
 import { ensureSubscriptionScheduler } from './library-subscriptions';
 import { invalidateLibraryIndex } from './library-index';
+// 20261231 方案 C：状态接口暴露按需转码运行情况
+import { getTranscodeStatus } from './library-transcode-service';
 import { MAX_LIBRARY_BATCH_EPISODES } from './library-types';
 import type {
   CreateLibraryBatchRequest,
@@ -960,6 +962,8 @@ export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Prom
       error: jellyfinError,
     },
     autoPosterFill: isAutoPosterFillEnabled(),
+    // 20261231 方案 C：转码状态（未启用媒体库时不查）
+    transcode: enabled ? await getTranscodeStatus() : undefined,
   };
 }
 

@@ -54,7 +54,21 @@ describe('isLibraryMediaPath', () => {
     expect(isLibraryMediaPath('variety/节目.mp4')).toBe(false);
   });
 
-  it('拒绝非媒体目录、非 mp4、隐藏目录与路径穿越', () => {
+  it('支持 MKV 等扩展名白名单（20261231 方案 C 起）', () => {
+    expect(isLibraryMediaPath('tv/安娜/S01E01.mkv')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片/某片.MKV')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片.m4v')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片.mov')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片.webm')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片.avi')).toBe(true);
+    expect(isLibraryMediaPath('movies/某片.ts')).toBe(true);
+    expect(isLibraryMediaPath('tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mkv')).toBe(true);
+    // 仍拒绝非视频扩展名
+    expect(isLibraryMediaPath('movies/某片.flv')).toBe(false);
+    expect(isLibraryMediaPath('movies/某片.mp3')).toBe(false);
+  });
+
+  it('拒绝非媒体目录、非视频、隐藏目录与路径穿越', () => {
     expect(isLibraryMediaPath('other/剧/Season 01/剧 - S01E01.mp4')).toBe(false);
     expect(isLibraryMediaPath('tv/剧/Season 01/剧 - S01E01.nfo')).toBe(false);
     expect(isLibraryMediaPath('tv/剧/Season 01/poster.jpg')).toBe(false);

@@ -22,6 +22,9 @@ ENV HOSTNAME=0.0.0.0
 # 非 root 用户
 RUN addgroup -S nodejs && adduser -S nextjs -G nodejs
 
+# 媒体库按需转码（方案 C）：ffprobe 探测编码 + ffmpeg 转 H.264/AAC（libx264 在 Alpine 的 ffmpeg 包内）
+RUN apk add --no-cache ffmpeg
+
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public

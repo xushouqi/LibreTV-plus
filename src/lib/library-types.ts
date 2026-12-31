@@ -173,6 +173,26 @@ export interface LibraryStatusResponse {
   };
   /** 自动补海报是否开启（后台巡检发现缺封面自动补齐；可在入库面板开关） */
   autoPosterFill?: boolean;
+  /** 方案 C 按需转码运行状态（供排查：并发/队列/缓存占用） */
+  transcode?: LibraryTranscodeStatus;
+}
+
+/** 方案 C 按需转码运行状态（与 library-transcode-service 的 TranscodeStatus 结构一致） */
+export interface LibraryTranscodeStatus {
+  /** 并发上限（LIBRARY_TRANSCODE_CONCURRENCY） */
+  concurrency: number;
+  /** 正在运行的 ffmpeg 数 */
+  running: number;
+  /** 排队等待的转码数 */
+  queued: number;
+  /** 当前活跃（有访问/转码）的文件数 */
+  activeFiles: number;
+  /** 转码缓存占用（字节） */
+  cacheBytes: number;
+  /** 缓存磁盘上限（字节，LIBRARY_TRANSCODE_CACHE_GB） */
+  cacheLimitBytes: number;
+  /** 活跃文件明细 */
+  files: Array<{ path: string; segments: number; lastAccessAt: number }>;
 }
 
 /** 运行时设置（持久化在 <LIBRARY_DATA_DIR>/library-settings.json） */

@@ -33,6 +33,13 @@ export interface LibraryBrowseBuildInput {
   resolveAbs: (relPath: string) => string | null;
   /** 读取一份 NFO 并解析；测试可注入替身 */
   readNfo: (absPath: string) => Promise<ParsedNfo | null>;
+  /**
+   * 可选的播放地址改写（20261231 方案 C 转码）：
+   * 传入相对路径与默认直连地址，返回实际交给播放器的地址（需转码时为带签名的 m3u8 地址）。
+   * 缺省（或返回空）时保持直连 `/api/library/file?path=...`。
+   * 注入而不是在纯逻辑里直接探测文件：本文件无 node 依赖、便于单测。
+   */
+  resolvePlaybackUrl?: (relPath: string, directUrl: string) => Promise<string>;
   /** 当前时间（毫秒） */
   now?: number;
 }
@@ -142,6 +149,13 @@ export interface LibraryBrowseResult {
 export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promise<LibraryBrowseResult> {
   const { tasks, entries, posters, resolveAbs, readNfo } = input;
   const now = input.now ?? Date.now();
+  /**
+   * 播放地址解析：需转码的文件换成带签名的转码 m3u8，其它保持直连（失败回退直连）。
+   * 20261231：先按去重后的文件路径并发（上限 4）解析完再进字段归并循环 —— mp4 需要 ffprobe
+   * 才能判断编码，串行探测几十上百个文件会让首页浏览等十几秒；非 mp4 容器不探测，几乎零成本。
+   */
+  const playbackUrlMap = new Map<string, string>();
+  const mediaUrl = (relPath: string): string => playbackUrlMap.get(relPath) || libraryFileUrl(relPath);
   const posterDirMap = buildPosterDirMap(posters);
 
   // —— 1. 已完成的入库任务（按 outputPath 建索引） ——
@@ -187,6 +201,31 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       size,
       mtimeMs: mtimeMs || now,
     });
+  }
+
+  // 并发解析播放地址（去重 + 上限 4，避免一次性 spawn 太多 ffprobe）
+  if (input.resolvePlaybackUrl) {
+    const resolveFn = input.resolvePlaybackUrl;
+    const uniquePaths = Array.from(new Set(allEntries.map((e) => e.outputPath).filter(Boolean)));
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const i = cursor++;
+        if (i >= uniquePaths.length) return;
+        const relPath = uniquePaths[i];
+        const direct = libraryFileUrl(relPath);
+        let url = direct;
+        try {
+          url = (await resolveFn(relPath, direct)) || direct;
+        } catch {
+          url = direct;
+        }
+        playbackUrlMap.set(relPath, url);
+      }
+    };
+    const workers: Array<Promise<void>> = [];
+    for (let w = 0; w < Math.min(4, uniquePaths.length); w += 1) workers.push(worker());
+    await Promise.all(workers);
   }
 
   const movieItems: LibraryBrowseItem[] = [];
@@ -275,8 +314,8 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       const fromDir = !plan.collection && topDir ? splitTitleYear(topDir) : null;
       // NFO：影片目录下的 movie.nfo，其次与视频同名的 .nfo（合集场景优先用同名 nfo）
       const nfoCandidates = plan.collection
-        ? [e.outputPath.replace(/\.mp4$/i, '.nfo'), relDir ? `${relDir}/movie.nfo` : '']
-        : [relDir ? `${relDir}/movie.nfo` : '', e.outputPath.replace(/\.mp4$/i, '.nfo')];
+        ? [e.outputPath.replace(/\.[a-z0-9]+$/i, '.nfo'), relDir ? `${relDir}/movie.nfo` : '']
+        : [relDir ? `${relDir}/movie.nfo` : '', e.outputPath.replace(/\.[a-z0-9]+$/i, '.nfo')];
       let nfo: ParsedNfo | null = null;
       for (const rel of nfoCandidates.filter(Boolean)) {
         const abs = resolveAbs(rel);
@@ -344,7 +383,7 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
           {
             episode: 1,
             season: 0,
-            url: libraryFileUrl(e.outputPath),
+            url: mediaUrl(e.outputPath),
             outputPath: e.outputPath,
             title: task?.episodeTitle || undefined,
             size: e.size,
@@ -422,7 +461,7 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
     const episode: LibraryBrowseEpisode = {
       episode: e.episode || 1,
       season: e.season || 1,
-      url: libraryFileUrl(e.outputPath),
+      url: mediaUrl(e.outputPath),
       outputPath: e.outputPath,
       title: task?.episodeTitle || undefined,
       size: e.size,

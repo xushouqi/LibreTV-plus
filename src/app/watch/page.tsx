@@ -33,6 +33,7 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { isDirectMediaUrl } from '@/lib/library-match';
+import { isLibraryTranscodeUrl } from '@/lib/library-transcode';
 import {
   LIBRARY_PLAYBACK_SOURCE_KEY,
   findLibraryBrowseItemByEpisodeUrl,
@@ -76,8 +77,10 @@ function WatchContent() {
   /** 媒体库内播放模式：/library 页点条目后进入（不查点播详情、不做缓存替换、隐藏下载/入库/换源） */
   const isLibrarySource = sourceKey === LIBRARY_PLAYBACK_SOURCE_KEY;
   // 库内播放：历史记录重进时可能只有 id（文件地址），没有 url 参数时用 id 兜底
+  // 方案 C：媒体库地址可能是直连 /api/library/file 或转码 /api/library/transcode.m3u8
   const directUrl =
-    searchParams.get('url') || (isLibrarySource && /^\/api\/library\/file\?/.test(vodId) ? vodId : '');
+    searchParams.get('url') ||
+    (isLibrarySource && /^\/api\/library\/(?:file\?|transcode\.m3u8\?)/.test(vodId) ? vodId : '');
   const titleParam = searchParams.get('title') || '';
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
   /** URL 是否显式带了 index 参数（缺省时库内播放按文件地址反查当前集下标） */
@@ -541,7 +544,8 @@ function WatchContent() {
                     !isLibrarySource &&
                     currentIndex + 1 < episodes.length &&
                     !playableByEpisode[String(currentIndex + 2)] &&
-                    !isDirectMediaUrl(episodes[currentIndex + 1])
+                    !isDirectMediaUrl(episodes[currentIndex + 1]) &&
+                    !isLibraryTranscodeUrl(episodes[currentIndex + 1])
                       ? episodes[currentIndex + 1]
                       : undefined
                   }

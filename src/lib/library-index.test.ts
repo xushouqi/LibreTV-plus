@@ -124,7 +124,7 @@ describe('scanLibrary 封面归属', () => {
     // 合集目录：tv/漫威宇宙系列剧集合集/<剧名>/...
     await write('tv/漫威宇宙系列剧集合集/假如/假如 S02/What If S02E01.VINEnc.mp4');
     await write('tv/漫威宇宙系列剧集合集/假如/假如 S02/What If S02E02.VINEnc.mp4');
-    await write('tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mkv'); // mkv 不收录
+    await write('tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mkv'); // 20261231：mkv 也收录（方案 C 转码播放）
     await write('tv/漫威宇宙系列剧集合集/鹰眼/S01E02.mp4');
     await write('tv/漫威宇宙系列剧集合集/洛基/洛基 S02/S02E01.mp4');
     await write('tv/漫威宇宙系列剧集合集/洛基/洛基 S01/S01E01.mp4');

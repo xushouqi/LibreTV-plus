@@ -51,6 +51,8 @@ beforeEach(async () => {
   // 根目录外的 nfo 探针：确认不会读到越界文件
   await fsp.writeFile(outside, '<movie><title>越界</title></movie>', 'utf8');
   process.env.LIBRARY_ROOT = root;
+  // 媒体库转码播放列表地址需要签名密钥，未配置时 browse 会回退直连文件地址
+  process.env.PROXY_SECRET = 'lib-browse-test-secret';
   guardResponse = null;
   mockTasks = [];
 });
@@ -59,6 +61,7 @@ afterEach(async () => {
   await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
   await fsp.rm(outside, { force: true }).catch(() => {});
   delete process.env.LIBRARY_ROOT;
+  delete process.env.PROXY_SECRET;
 });
 
 describe('GET /api/library/browse', () => {
@@ -170,8 +173,14 @@ describe('GET /api/library/browse', () => {
     expect(baxian.title).toBe('八仙！');
     expect(baxian.year).toBe('2026');
     expect(decodeURIComponent(baxian.posterUrl || '')).toContain('movies/八仙！ (2026)/poster.jpg');
-    // mkv 不收录
-    expect(data.items.some((i) => i.episodes.some((e) => /\.mkv$/i.test(e.outputPath)))).toBe(false);
+    // 20261231 方案 C：mkv 收录但走转码（非 mp4 容器直接下发带签名的转码 m3u8，不探测）
+    const mkvItem = data.items.find((i) => i.episodes.some((e) => /\.mkv$/i.test(e.outputPath)));
+    expect(mkvItem).toBeTruthy();
+    const mkvEp = mkvItem!.episodes.find((e) => /\.mkv$/i.test(e.outputPath))!;
+    expect(mkvEp.url).toContain('/api/library/transcode.m3u8?');
+    expect(decodeURIComponent(mkvEp.url)).toContain('movies/某个MKV/某个MKV.mkv');
+    // 直连 mp4 仍是 /api/library/file（测试环境无 ffprobe，探测失败按旧行为直连）
+    expect(show.episodes[0].url).toContain('/api/library/file?path=');
   });
 
   it('NFO 读取不会越出媒体库根目录', async () => {

@@ -14,6 +14,7 @@ import type {
   LibrarySubscription,
 } from './library-client';
 import { sanitizeName } from './library-naming';
+import { parseLibraryPlaybackPath } from './library-transcode';
 
 /** 媒体库页筛选标签：全部 / 电影 / 剧集 / 综艺 / 订阅（订阅中的剧集单独成栏） */
 export type LibraryBrowseFilterKind = 'all' | LibraryKind | 'subscribed';
@@ -188,7 +189,7 @@ export interface LibraryWatchParams {
   season?: number;
   /** 当前集号（1 起） */
   episode: number;
-  /** 当前集可播放地址（/api/library/file?path=...） */
+  /** 当前集可播放地址（/api/library/file?path=... 或转码 /api/library/transcode.m3u8?path=...） */
   url: string;
   /** 第几集切换用（前端集号下标，0 起，可选） */
   index?: number;
@@ -218,6 +219,19 @@ export function buildLibraryWatchUrl(params: LibraryWatchParams): string {
 }
 
 /**
+ * 两个媒体库播放地址是否指向同一个文件。
+ * 方案 C 转码地址带 exp/sig（每次签发都不同），不能直接比字符串 ——
+ * 属于媒体库地址（直连 file 或转码 transcode.m3u8 / transcode）时按 path 比；否则退回全等。
+ */
+export function isSameLibraryPlaybackUrl(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const pa = parseLibraryPlaybackPath(a);
+  const pb = parseLibraryPlaybackPath(b);
+  return Boolean(pa && pb && pa === pb);
+}
+
+/**
  * 库内播放：在 browse 列表里按当前文件地址找到所属条目（找不到返回 null）。
  * 库内播放的 URL 不携带条目 id，只能靠「当前集的文件地址」反查所属剧集。
  */
@@ -226,7 +240,7 @@ export function findLibraryBrowseItemByEpisodeUrl<T extends { episodes: Array<{ 
   url: string | undefined
 ): T | null {
   if (!url) return null;
-  return (items || []).find((it) => it.episodes.some((ep) => ep.url === url)) ?? null;
+  return (items || []).find((it) => it.episodes.some((ep) => isSameLibraryPlaybackUrl(ep.url, url))) ?? null;
 }
 
 /**
@@ -247,7 +261,7 @@ export function resolveLibraryEpisodeIndex(
     return clamp(params.index);
   }
   if (params.url) {
-    const hit = list.findIndex((ep) => ep.url === params.url);
+    const hit = list.findIndex((ep) => isSameLibraryPlaybackUrl(ep.url, params.url));
     if (hit >= 0) return hit;
   }
   if (typeof params.index === 'number' && Number.isFinite(params.index)) {

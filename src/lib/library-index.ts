@@ -4,6 +4,7 @@ import { getLibraryConfig, isLibraryEnabled } from './library-config';
 import {
   isCollectionShowDirName,
   isLibraryPosterFileName,
+  isLibraryVideoFileName,
   isSeasonOrEditionDirName,
   isVideoStemPosterFileName,
   videoStemOf,
@@ -11,7 +12,8 @@ import {
 import type { LibraryKind } from './library-types';
 
 /**
- * 媒体库文件索引：扫描 LIBRARY_ROOT 下 movies/tv/variety，列出可直接播放的 mp4。
+ * 媒体库文件索引：扫描 LIBRARY_ROOT 下 movies/tv/variety，列出视频文件（mp4/mkv/… 扩展名白名单见
+ * library-file.ts 的 LIBRARY_VIDEO_EXTS；非 mp4 容器由播放地址解析层改写成转码 m3u8）。
  *
  * 为什么需要它：入库任务记录只保留最近 200 条，记录被清理/任务历史被截断后文件仍在媒体库；
  * 另外用户也可能手动把文件放进媒体库。播放页需要按「片名 + 季 + 集」自动命中这些文件，
@@ -134,7 +136,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
     for (const it of items) {
       if (it.name.startsWith('.')) continue;
       if (it.isDirectory()) dirHasSubdir = true;
-      else if (it.isFile() && /\.mp4$/i.test(it.name)) mp4Count += 1;
+      else if (it.isFile() && isLibraryVideoFileName(it.name)) mp4Count += 1;
     }
     // 目录级封面（poster/folder）只登记在非 movies 根目录这一层：
     // movies 根目录的 poster.jpg/poster.jpg 不放行（避免一张根目录封面被套给所有散文件，
@@ -155,7 +157,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
       depth >= 1 &&
       (items.some((it) => it.isFile() && /^tvshow\.nfo$/i.test(it.name)) ||
         items.some((it) => it.isDirectory() && SEASON_SUBDIR_RE.test(it.name)) ||
-        items.some((it) => it.isFile() && /\.mp4$/i.test(it.name) && EPISODE_RE.test(it.name)));
+        items.some((it) => it.isFile() && isLibraryVideoFileName(it.name) && EPISODE_RE.test(it.name)));
     // 目录级封面可下传给子级/本级 mp4 的条件
     const inheritDirPoster = singleMovieDir || isShowRootDir;
     for (const item of items) {
@@ -176,12 +178,12 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
         }
         continue;
       }
-      if (!item.isFile() || !/\.mp4$/i.test(item.name)) continue;
+      if (!item.isFile() || !isLibraryVideoFileName(item.name)) continue;
       const stat = await fsp.stat(abs).catch(() => null);
       if (!stat?.isFile()) continue;
       const relPath = `${relDir ? `${relDir}/` : ''}${item.name}`;
       // 展示名：有影片目录时用顶层影片目录名；顶层散文件用文件名（去扩展名）
-      const displayName = showName || item.name.replace(/\.mp4$/i, '');
+      const displayName = showName || item.name.replace(/\.[a-z0-9]+$/i, '');
       // 视频同名封面（<视频基名>-poster.jpg / -folder.jpg）优先于目录级封面。
       // 即使所在目录是「单片目录」也优先认同名封面：目录里可能同时有 tvshow.nfo + 剧目录级的
       // poster.jpg（旧剧集目录挪进 movies 的情况），此时该目录形如剧根，stored 的 poster.jpg 就是正主。
@@ -224,7 +226,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
           if (depth < SHOW_MAX_DEPTH) {
             await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
           }
-        } else if (item.isFile() && /\.mp4$/i.test(item.name)) {
+        } else if (item.isFile() && isLibraryVideoFileName(item.name)) {
           files.push({ relDir, name: item.name, abs });
         }
       }
@@ -277,7 +279,7 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
       const showRel = `${kind}/${show.name}`;
       const directItems = await readDirSafe(showDir);
       const subDirs = directItems.filter((it) => it.isDirectory() && !it.name.startsWith('.'));
-      const directMp4 = directItems.filter((it) => it.isFile() && /\.mp4$/i.test(it.name));
+      const directMp4 = directItems.filter((it) => it.isFile() && isLibraryVideoFileName(it.name));
       // 合集目录判定：顶层目录带合集特征，且其下确有「非分季/版本」的子目录
       const subShows = isCollectionShowDirName(show.name)
         ? subDirs.filter((it) => !isSeasonOrEditionDirName(it.name))

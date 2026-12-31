@@ -1,6 +1,7 @@
 import type HlsType from 'hls.js';
 import { stripAdGroups } from './m3u8';
 import { buildSegmentCacheKey, readCachedSegment, touchMeta } from './video-cache';
+import { isLibraryTranscodeUrl } from './library-transcode';
 
 /**
  * hls.js loader 工厂：在同一个 loader 里组合「广告过滤」与「片段缓存命中」。
@@ -63,6 +64,13 @@ export function createHlsLoader(
 
         // —— BYTERANGE 分片：整文件切片，无法独立缓存，直接回源 ——
         if (context.rangeStart || context.rangeEnd) {
+          load(context, config, callbacks);
+          return;
+        }
+
+        // —— 媒体库按需转码分片（/api/library/transcode?path=..&seg=N&exp=..&sig=..）——
+        // 地址带 exp/sig 每次不同，片段缓存永不命中；分片本身很小且服务端已有缓存，直接回源
+        if (context.url && isLibraryTranscodeUrl(String(context.url))) {
           load(context, config, callbacks);
           return;
         }

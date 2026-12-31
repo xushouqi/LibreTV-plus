@@ -4,6 +4,8 @@ import { isLibraryEnabled } from '@/lib/library-config';
 import { listLibraryTasks } from '@/lib/library-service';
 import { getLibraryIndex } from '@/lib/library-index';
 import { findLibraryCache, libraryFileUrl, type LibraryCacheTask } from '@/lib/library-match';
+//xu 20261231 方案 C 按需转码：需转码文件返回带签名的转码播放列表地址
+import { resolveLibraryPlaybackUrl } from '@/lib/library-transcode-service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -138,6 +140,7 @@ export async function POST(req: Request) {
   const byEpisode: Record<string, string> = {};
   const episodes: EpisodeQuery[] =
     parsed.episodes.length > 0 ? parsed.episodes : [{ episode: 1, url: parsed.url }];
+  const hits: Array<{ episode: string; outputPath: string }> = [];
   for (const q of episodes) {
     const hit = findLibraryCache(candidates, {
       url: q.url ?? parsed.url,
@@ -145,8 +148,23 @@ export async function POST(req: Request) {
       season: parsed.season,
       episode: q.episode,
     });
-    if (hit?.outputPath) byEpisode[String(q.episode)] = libraryFileUrl(hit.outputPath);
+    if (hit?.outputPath) hits.push({ episode: String(q.episode), outputPath: hit.outputPath });
   }
+  //xu 20261231 需转码（HEVC/AC-3/MKV 等）的文件给转码 m3u8，其余仍是直连文件地址；
+  // 并发上限 4 解析（mp4 需 ffprobe 判断编码，整季 20 集串行会拖到几秒；非 mp4 容器不探测）
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const i = cursor++;
+      if (i >= hits.length) return;
+      const { episode, outputPath } = hits[i];
+      const direct = libraryFileUrl(outputPath);
+      byEpisode[episode] = await resolveLibraryPlaybackUrl(outputPath, direct).catch(() => direct);
+    }
+  };
+  const workers: Array<Promise<void>> = [];
+  for (let w = 0; w < Math.min(4, hits.length); w += 1) workers.push(worker());
+  await Promise.all(workers);
   return NextResponse.json({
     enabled: true,
     byEpisode,

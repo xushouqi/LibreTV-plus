@@ -1,7 +1,8 @@
 /**
  * 媒体库本地文件读取（GET /api/library/file）的纯逻辑：
  * - HTTP Range 解析（单区间，支持 bytes=a-b / bytes=a- / bytes=-n）；
- * - 允许读取的路径白名单（LIBRARY_ROOT 下 movies/tv/variety 三个媒体目录内的 .mp4）。
+ * - 允许读取的路径白名单（LIBRARY_ROOT 下 movies/tv/variety 三个媒体目录内的视频文件，
+ *   扩展名白名单见 LIBRARY_VIDEO_EXTS：mp4/m4v/mov/mkv/webm/avi/ts）。
  * 不依赖 node 模块，便于单测。
  */
 
@@ -46,6 +47,22 @@ export function parseByteRange(header: string | null | undefined, size: number):
 /** 允许读取的媒体目录：movies / tv（20261231 起新入库不再写 variety，仅兼容历史目录） */
 const LIBRARY_MEDIA_ROOTS = new Set(['movies', 'tv', 'variety']);
 
+/**
+ * 媒体库视频扩展名（20261231 支持 MKV 起）：
+ * - mp4 / m4v / mov：可直连（若编码不支持再由服务端转码，见 library-transcode.ts）；
+ * - mkv / webm / avi / ts：浏览器不能直连，统一走服务端按需转码成 HLS。
+ * 统一小写、不带点。
+ */
+export const LIBRARY_VIDEO_EXTS: readonly string[] = ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'ts'];
+
+/** 判断文件名（或任意路径末段）是否是媒体库视频文件（按扩展名白名单） */
+export function isLibraryVideoFileName(name: string): boolean {
+  const lower = (name || '').toLowerCase();
+  const i = lower.lastIndexOf('.');
+  if (i < 0) return false;
+  return LIBRARY_VIDEO_EXTS.includes(lower.slice(i + 1));
+}
+
 /** 统一整理请求里的相对路径（trim、解码、反斜杠转正斜杠、去前导斜杠）；非法返回 null */
 export function normalizeLibraryRelPath(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -70,12 +87,13 @@ function isValidSegments(segments: string[]): boolean {
 }
 
 /**
- * 路径白名单：只允许读取 LIBRARY_ROOT 下 movies/tv/variety 目录里的 .mp4 文件。
+ * 路径白名单：只允许读取 LIBRARY_ROOT 下 movies/tv/variety 目录里的视频文件
+ * （扩展名白名单见 LIBRARY_VIDEO_EXTS：mp4/m4v/mov/mkv/webm/avi/ts）。
  * - 拒绝空段、`.`、`..`、隐藏段（以 `.` 开头，例如 .libretv-tmp）与其它非视频文件（NFO/海报）；
- * - movies 允许直接放在 movies 根目录的散文件（`movies/影片.mp4`）与任意子目录里的 mp4（合集目录）；
- * - tv/variety 仍要求至少是 `tv/<剧名>/<文件>.mp4`（tv 根目录散文件不算剧集）；
+ * - movies 允许直接放在 movies 根目录的散文件（`movies/影片.mp4`）与任意子目录里的视频（合集目录）；
+ * - tv/variety 仍要求至少是 `tv/<剧名>/<文件>`（tv 根目录散文件不算剧集）；
  * - 具体越界仍由 resolveInsideRoot 再兜一层。
- * 这样既覆盖入库任务产物（文件名由命名规范生成，必然满足），也覆盖用户手动放进媒体库的 mp4。
+ * 这样既覆盖入库任务产物（文件名由命名规范生成，必然满足），也覆盖用户手动放进媒体库的视频。
  */
 export function isLibraryMediaPath(relPath: string): boolean {
   if (!relPath) return false;
@@ -87,7 +105,7 @@ export function isLibraryMediaPath(relPath: string): boolean {
   if (segments.length < minSegments) return false;
   if (!isValidSegments(segments)) return false;
   const last = segments[segments.length - 1];
-  return /\.mp4$/i.test(last);
+  return isLibraryVideoFileName(last);
 }
 
 /* ============================================================================

@@ -15,6 +15,7 @@ import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { isDirectMediaUrl, isLibraryFileUrl } from '@/lib/library-match';
+import { isLibraryTranscodeUrl } from '@/lib/library-transcode';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import {
   findActiveSegment,
@@ -242,7 +243,8 @@ export function PlayerShell({
     const p = propsRef.current;
     if (!p.episodeKey) return;
     // 预取器只面向 HLS 分片：媒体库本地 MP4 / 直链没有 m3u8 可解析，直接跳过
-    if (isDirectMediaUrl(mediaUrl)) return;
+    // 方案 C 转码地址（/api/library/transcode.m3u8）也不预取：预取会连续触发服务端转码，白耗 CPU
+    if (isDirectMediaUrl(mediaUrl) || isLibraryTranscodeUrl(mediaUrl)) return;
     getVideoPrefetcher().ensure({
       m3u8Url: mediaUrl,
       currentTime,
@@ -250,7 +252,13 @@ export function PlayerShell({
       horizonSeconds,
       onProgress: (stats) => {
         // 当前集预取完成且存在下一集（且下一集是 m3u8 源）：用独立预取器预热下一集前 7 分钟
-        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey && !isDirectMediaUrl(p.nextUrl)) {
+        if (
+          stats.state === 'done' &&
+          p.nextUrl &&
+          p.nextEpisodeKey &&
+          !isDirectMediaUrl(p.nextUrl) &&
+          !isLibraryTranscodeUrl(p.nextUrl)
+        ) {
           getNextEpisodePrefetcher().ensure({
             m3u8Url: p.nextUrl,
             currentTime: 0,
@@ -452,6 +460,8 @@ export function PlayerShell({
           if (
             allowProxyFallback &&
             !mediaUrl.startsWith('/api/proxy') &&
+            // 媒体库转码地址走同源 Cookie 鉴权，经 /api/proxy 包装后分片相对地址会解析错，不走代理
+            !isLibraryTranscodeUrl(mediaUrl) &&
             (decision.attempt >= 2 || data.details === 'manifestLoadError')
           ) {
             showHint('直连失败，改用代理重试...');
@@ -780,7 +790,10 @@ export function PlayerShell({
       // 媒体库缓存文件不可用（被删除/损坏）：回退到源站地址继续播放。
       // 只在「当前地址是媒体库文件」时回退：切回源站后即便再出错也不会来回打转
       const fallback = propsRef.current.fallbackUrl;
-      if (isLibraryFileUrl(currentMediaUrlRef.current) && fallback) {
+      if (
+        (isLibraryFileUrl(currentMediaUrlRef.current) || isLibraryTranscodeUrl(currentMediaUrlRef.current)) &&
+        fallback
+      ) {
         showHint('媒体库缓存不可用，已回退源站播放');
         loadEpisode(fallback);
         return;

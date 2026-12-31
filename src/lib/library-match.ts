@@ -40,13 +40,24 @@ export function isLibraryFileUrl(url: string): boolean {
 
 /**
  * 从媒体库文件地址里还原相对路径（用于「缓存文件缺失时仍按它匹配」以及 URL 变化检测）。
+ * 也支持方案 C 转码地址（/api/library/transcode.m3u8?path=..&exp=..&sig=..），
+ * 因为带签名的地址每次签发都不同，跨请求比较只能按 path 比。
  * 非媒体库地址返回 null。
  */
 export function parseLibraryFilePath(url: string): string | null {
-  if (!isLibraryFileUrl(url)) return null;
-  const query = url.slice(LIBRARY_FILE_ROUTE.length + 1);
+  if (!url || typeof url !== 'string') return null;
+  let query: string | null = null;
+  if (isLibraryFileUrl(url)) {
+    query = url.slice(LIBRARY_FILE_ROUTE.length + 1);
+  } else if (url.startsWith('/api/library/transcode.m3u8?')) {
+    query = url.slice('/api/library/transcode.m3u8?'.length);
+  } else if (url.startsWith('/api/library/transcode?')) {
+    query = url.slice('/api/library/transcode?'.length);
+  } else {
+    return null;
+  }
   const raw = new URLSearchParams(query).get('path');
-  return raw && raw.trim() ? raw : null;
+  return raw && raw.trim() ? raw.trim() : null;
 }
 
 /** 直连可播的媒体扩展名（不走 hls.js，直接交给 <video>） */

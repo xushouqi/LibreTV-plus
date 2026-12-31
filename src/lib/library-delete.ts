@@ -1,7 +1,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from './library-config';
-import { isLibraryMediaPath, normalizeLibraryRelPath } from './library-file';
+import { isLibraryMediaPath, isLibraryVideoFileName, normalizeLibraryRelPath } from './library-file';
 import { resolveLibraryShowRoot } from './library-file';
 import { invalidateLibraryIndex } from './library-index';
 import { notifyJellyfinUpdate } from './jellyfin';
@@ -118,7 +118,7 @@ async function collectFilesRecursive(absDir: string, relDir: string, out: Delete
   }
 }
 
-/** 统计目录子树里的 mp4 数量 */
+/** 统计目录子树里的视频文件数量（mp4/mkv/…，与媒体库索引同一白名单） */
 async function countMp4(dirAbs: string): Promise<number> {
   let count = 0;
   const entries = await readDirSafe(dirAbs);
@@ -126,7 +126,7 @@ async function countMp4(dirAbs: string): Promise<number> {
     if (it.name.startsWith('.')) continue;
     const abs = path.join(dirAbs, it.name);
     if (it.isDirectory()) count += await countMp4(abs);
-    else if (it.isFile() && /\.mp4$/i.test(it.name)) count += 1;
+    else if (it.isFile() && isLibraryVideoFileName(it.name)) count += 1;
   }
   return count;
 }
@@ -224,7 +224,7 @@ export async function deleteLibraryMedia(body: unknown): Promise<LibraryDeleteRe
     if (!atMoviesRoot) {
       const entries = await readDirSafe(dirAbs);
       const hasSubdir = entries.some((e) => e.isDirectory());
-      const mp4s = entries.filter((e) => e.isFile() && !e.name.startsWith('.') && /\.mp4$/i.test(e.name));
+      const mp4s = entries.filter((e) => e.isFile() && !e.name.startsWith('.') && isLibraryVideoFileName(e.name));
       const singleMovieDir = !hasSubdir && mp4s.length === 1 && mp4s[0].name === fileBase;
       if (singleMovieDir) {
         const dirRel = segments.slice(0, -1).join('/');
@@ -263,7 +263,7 @@ export async function deleteLibraryMedia(body: unknown): Promise<LibraryDeleteRe
     const files: DeletedFileInfo[] = [];
     await collectFilesRecursive(showAbs, showRel, files);
     plan.files = files;
-    plan.videoPaths = files.filter((f) => /\.mp4$/i.test(f.abs)).map((f) => f.rel);
+    plan.videoPaths = files.filter((f) => isLibraryVideoFileName(f.abs)).map((f) => f.rel);
     if (plan.videoPaths.length === 0) plan.videoPaths.push(relPath);
     plan.removeDirs.push({ abs: showAbs, rel: showRel });
     plan.showRel = showRel;

@@ -86,6 +86,12 @@ describe('parseMovieFileName', () => {
   it('兜底：无法解析时回退原文件名（去扩展名）', () => {
     expect(parseMovieFileName('D.D.2026.2160p.4K.SDR（官中）星晴.mp4').title).toBe('D.D');
   });
+
+  it('从 tv 挪进 movies 的单集式文件名：去掉末尾 SxxExx，不残留悬空左括号', () => {
+    expect(parseMovieFileName('八仙！ (2026) - S01E01.mp4')).toEqual({ title: '八仙！', year: '2026' });
+    expect(parseMovieFileName('八仙！ (2026) - S01E02 (1).mp4').title).toBe('八仙！');
+    expect(parseMovieFileName('基地 第三季 (2026) - S03E01.mp4').title).toBe('基地 第三季');
+  });
 });
 
 describe('yearFromFileName', () => {

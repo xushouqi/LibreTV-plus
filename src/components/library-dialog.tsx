@@ -545,7 +545,7 @@ export function LibraryDialog({
                 {status?.jellyfin.configured ? '（完成后自动通知 Jellyfin 刷新）' : '（未配置 Jellyfin，仅落盘）'}。
               </p>
               <p className="break-all text-faint">
-                保存位置：{kind === 'movie' ? 'movies' : kind === 'tv' ? 'tv' : 'variety'}/…/{kind === 'movie' ? '' : `Season ${seasonPad}/`}
+                保存位置：{kind === 'movie' ? 'movies' : 'tv'}/…/{kind === 'movie' ? '' : `Season ${seasonPad}/`}
                 {kind === 'movie'
                   ? '片名 (年份).mp4'
                   : `片名 - S${seasonPad}E${String(firstEpisodeLabel).padStart(2, '0')}.mp4`}

@@ -57,6 +57,8 @@ function titleHeadOf(stem: string): string {
   }
   let head = stem.slice(0, cut);
   head = head.replace(/[\[【(（][^\]】)）]*[\]】)）]\s*$/g, ' ').trim();
+  // 年份紧跟在未闭合的左括号后（「八仙！ (2026)」被年份截断后留下「八仙！ (」）：去掉悬空括号
+  head = head.replace(/[\[【(（]\s*$/, '').trim();
   head = head.replace(/[.\-_]+$/g, '').trim();
   head = head.replace(TAIL_NOISE_RE, '').trim();
   // 文件名里中文片名与英文片名常用「.」连接：取第一段（中文优先）。
@@ -98,7 +100,11 @@ export function yearFromFileName(fileName: string): string | undefined {
  *   「揭秘日.2026（4K+1080P）中字」→ { title: '揭秘日', year: '2026' }
  */
 export function parseMovieFileName(fileName: string): { title: string; year?: string } {
-  const stem = fileName.replace(/\.[a-z0-9]+$/i, '');
+  const rawStem = fileName.replace(/\.[a-z0-9]+$/i, '');
+  // 单集式文件名（如从 tv 挪进 movies 的「八仙！ (2026) - S01E01.mp4」）：去掉末尾的 SxxExx 单集标记，
+  // 否则片名会被解析成「八仙！ (」这种残缺串
+  const stem =
+    rawStem.replace(/[\s._\-]*S\d{1,2}E\d{1,4}\s*$/i, '').replace(/[\s._\-]+$/, '').trim() || rawStem;
   const stripped = stripLeadingIndex(stem);
   let title = titleHeadOf(stripped);
   if (!title) title = titleHeadOf(stem);

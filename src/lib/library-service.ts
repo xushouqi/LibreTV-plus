@@ -4,9 +4,11 @@ import crypto from 'node:crypto';
 import {
   getDiskFree,
   getLibraryConfig,
+  isAutoPosterFillEnabled,
   isLibraryEnabled,
   loadLibrarySettings,
   resolveInsideRoot,
+  setAutoPosterFill,
   setRuntimeConcurrency,
 } from './library-config';
 import { buildLibraryPaths, sanitizeName } from './library-naming';
@@ -152,6 +154,12 @@ export async function ensureLibraryLoaded(): Promise<void> {
   await sweepStaleSegmentCaches(cfg, state.tasks, keep);
   // 启动订阅追更的每小时定时刷新（模块加载即可调用；此处再确保一次）
   void ensureSubscriptionScheduler();
+  // 启动「自动补全封面」巡检定时器（动态引入避免与 library-poster-fill 形成静态循环依赖）
+  void import('./library-poster-fill')
+    .then((m) => m.ensureAutoPosterFillScheduler())
+    .catch((err) => {
+      console.warn('[LibreTV] 启动自动补海报调度失败：', err instanceof Error ? err.message : err);
+    });
   schedulePump();
 }
 
@@ -951,6 +959,7 @@ export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Prom
       ok: jellyfinOk,
       error: jellyfinError,
     },
+    autoPosterFill: isAutoPosterFillEnabled(),
   };
 }
 
@@ -960,15 +969,36 @@ export async function getLibraryStatus(opts?: { checkJellyfin?: boolean }): Prom
  * 调大：立刻按新上限补位调度等待中的任务；
  * 调小：正在跑的任务不打断，等它们结束后按新上限继续（pump 每次都会读当前配置）。
  */
-export async function updateLibrarySettings(body: unknown): Promise<{ concurrency: number; running: number }> {
+export async function updateLibrarySettings(
+  body: unknown
+): Promise<{ concurrency: number; running: number; autoPosterFill: boolean }> {
   if (!body || typeof body !== 'object') throw new Error('请求体必须是 JSON 对象');
-  const raw = (body as Record<string, unknown>).concurrency;
-  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  if (!Number.isFinite(n)) throw new Error('concurrency 必须是 1-10 的数字');
   await ensureLibraryLoaded();
-  const concurrency = await setRuntimeConcurrency(n);
-  schedulePump();
+  const r = body as Record<string, unknown>;
+  let concurrency = getLibraryConfig().concurrency;
+  let concurrencyChanged = false;
+  if (r.concurrency !== undefined) {
+    const n = typeof r.concurrency === 'number' ? r.concurrency : typeof r.concurrency === 'string' && r.concurrency.trim() !== '' ? Number(r.concurrency) : NaN;
+    if (!Number.isFinite(n)) throw new Error('concurrency 必须是 1-10 的数字');
+    concurrency = await setRuntimeConcurrency(n);
+    concurrencyChanged = true;
+    console.info(`[LibreTV] 入库并发数已调整为 ${concurrency}`);
+  }
+  if (r.autoPosterFill !== undefined) {
+    if (typeof r.autoPosterFill !== 'boolean') throw new Error('autoPosterFill 必须是布尔值');
+    const next = await setAutoPosterFill(r.autoPosterFill);
+    console.info(`[LibreTV] 自动补海报已${next ? '开启' : '关闭'}`);
+    if (next) {
+      // 重新打开时立刻巡检一次，不用等下一个周期
+      void import('./library-poster-fill')
+        .then((m) => m.scheduleAutoPosterFillQuickCheck())
+        .catch(() => {});
+    }
+  }
+  if (r.concurrency === undefined && r.autoPosterFill === undefined) {
+    throw new Error('缺少可修改的设置项（concurrency / autoPosterFill）');
+  }
+  if (concurrencyChanged) schedulePump();
   const state = getState();
-  console.info(`[LibreTV] 入库并发数已调整为 ${concurrency}`);
-  return { concurrency, running: state.running.size };
+  return { concurrency, running: state.running.size, autoPosterFill: isAutoPosterFillEnabled() };
 }

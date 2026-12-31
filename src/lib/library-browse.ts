@@ -7,7 +7,7 @@
  */
 
 import { baseNameOfShowDir, type LibraryIndexEntry } from './library-index';
-import { isLibraryPosterFileName, isStemPosterFileName } from './library-file';
+import { isCollectionShowDirName, isLibraryPosterFileName, isSeasonOrEditionDirName, isStemPosterFileName, resolveLibraryShowRoot } from './library-file';
 import { libraryFileUrl, libraryPosterUrl } from './library-match';
 import { parseMovieFileName, resolveMovieFolder } from './library-movie-title';
 import { sanitizeName } from './library-naming';
@@ -175,9 +175,11 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       }
     }
     const segments = outPath.split('/');
+    const taskRoot = t.kind === 'movie' ? null : resolveLibraryShowRoot(outPath);
     allEntries.push({
       kind: t.kind,
-      showName: t.kind === 'movie' ? (segments.length > 2 ? segments[1] : '') : (segments[1] || t.title),
+      showName: t.kind === 'movie' ? (segments.length > 2 ? segments[1] : '') : (taskRoot?.showName || segments[1] || t.title),
+      ...(t.kind !== 'movie' ? { showDir: taskRoot?.rootRel || `${segments[0]}/${segments[1]}` } : {}),
       baseName: sanitizeName(t.title, t.title),
       season: t.kind === 'movie' ? 0 : t.season,
       episode: t.kind === 'movie' ? 0 : t.episode,
@@ -195,6 +197,20 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
     const key = normPathKey(dirOf(e.outputPath));
     movieDirCount.set(key, (movieDirCount.get(key) || 0) + 1);
   }
+  // 剧集结构被挪进 movies 的目录（movies/<片名 (年份)>/Season 01/SxxExx.mp4）：
+  // 顶层目录的 poster.jpg 就是这部剧的封面（该目录下只有这一部剧，不算共享合集目录）。
+  // 收集这些顶层目录，供其下任意深度的 mp4 回退目录级封面。
+  const movieShowRoots = new Set<string>();
+  for (const e of allEntries) {
+    if (e.kind !== 'movie') continue;
+    const rel = dirOf(e.outputPath);
+    const inner = rel.replace(/^movies\/?/i, '');
+    const segs = inner.split('/').filter(Boolean);
+    if (segs.length < 2) continue; // 至少 movies/<片名目录>/<Season …>
+    if (segs.slice(1).some((s) => isSeasonOrEditionDirName(s))) {
+      movieShowRoots.add(normPathKey(`movies/${segs[0]}`));
+    }
+  }
   interface EpisodicGroup {
     id: string;
     kind: LibraryKind;
@@ -202,6 +218,47 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
     dir: string;
   }
   const episodic = new Map<string, LibraryBrowseItem & EpisodicGroup>();
+  /**
+   * 20261231：综艺与剧集同存 tv/ 目录，目录本身不再能区分剧集/综艺。
+   * 以入库任务记录反推类型：同一剧名只有综艺任务、没有剧集任务时仍按综艺展示，
+   * 这样媒体库分类筛选、计数与 NFO/订阅逻辑保持原有语义；无任务记录的手动文件按剧集处理。
+   */
+  const showKindCache = new Map<string, LibraryKind>();
+  const resolveShowKind = (dirKind: LibraryKind, showName: string, dir?: string): LibraryKind => {
+    if (dirKind !== 'tv') return dirKind;
+    const cacheKey = `${dirKind}|${showName}|${dir || ''}`;
+    const cached = showKindCache.get(cacheKey);
+    if (cached) return cached;
+    const parsed = splitTitleYear(showName);
+    const nameKeys = new Set([
+      normalizeTitle(showName),
+      normalizeTitle(parsed.base),
+    ]);
+    let hasTv = false;
+    let hasVariety = false;
+    for (const t of tasks) {
+      if (t.kind !== 'tv' && t.kind !== 'variety') continue;
+      // 合集目录下的子剧按「剧根目录」优先匹配任务，避免同名剧任务串台
+      if (dir && t.outputPath) {
+        const tr = resolveLibraryShowRoot(t.outputPath);
+        if (tr && normPathKey(tr.rootRel) === normPathKey(dir)) {
+          if (t.kind === 'tv') hasTv = true;
+          else hasVariety = true;
+          continue;
+        }
+      }
+      const keysToTry = [
+        normalizeTitle(t.title),
+        normalizeTitle(baseNameOfShowDir(t.title)),
+      ];
+      if (!keysToTry.some((k) => k && nameKeys.has(k))) continue;
+      if (t.kind === 'tv') hasTv = true;
+      else hasVariety = true;
+    }
+    const resolved: LibraryKind = !hasTv && hasVariety ? 'variety' : 'tv';
+    showKindCache.set(cacheKey, resolved);
+    return resolved;
+  };
 
   for (const e of allEntries) {
     const task = completedByPath.get(normPathKey(e.outputPath));
@@ -258,6 +315,14 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
           : !sharedDir
             ? posterDirMap.get(normPathKey(relDir))
             : undefined;
+      // 封面兜底：剧集结构被挪进 movies 的目录（movies/八仙！ (2026)/Season 01/SxxExx.mp4），
+      // mp4 在 Season 子目录里拿不到顶层目录的 poster.jpg → 回退该剧根的目录级封面。
+      // 仅对确认是剧集结构的顶层目录生效，合集目录（movies/合集/第1阶段/xx.mp4）不会套用集合封面。
+      const showRootPoster =
+        innerDir && movieShowRoots.has(normPathKey(`movies/${topDir}`))
+          ? posterDirMap.get(normPathKey(`movies/${topDir}`))
+          : undefined;
+      const finalPoster = localPoster || showRootPoster;
       const desc = taskMeta?.desc || nfo?.plot || undefined;
       const metaActorList = metaActors(taskMeta);
       const metaGenreList = metaGenres(taskMeta);
@@ -272,7 +337,7 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
         director: taskMeta?.director || nfo?.director || undefined,
         genres: metaGenreList.length > 0 ? metaGenreList : (nfo?.genres ?? []),
         area: taskMeta?.area || nfo?.country || undefined,
-        posterUrl: pickPosterUrl(localPoster, taskMeta?.cover),
+        posterUrl: pickPosterUrl(finalPoster, taskMeta?.cover),
         updatedAt: Math.round(task?.finishedAt || task?.updatedAt || e.mtimeMs || 0) || undefined,
         size: e.size,
         episodes: [
@@ -290,16 +355,20 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       continue;
     }
 
-    // —— 剧集 / 综艺：按「类型 + 剧名目录」聚合 ——
+    // —— 剧集 / 综艺：按「类型 + 剧根目录」聚合（合集目录下每个子目录各算一部剧） ——
     const showName = e.showName || '';
-    const groupKey = `${e.kind}|${showName}`;
+    const showDirKey = (e.showDir || `${e.kind}/${showName}`).replace(/\/+$/, '');
+    const showKind = resolveShowKind(e.kind, showName, showDirKey);
+    // 剧根目录：优先用索引里记录的 showDir（合集目录下的子剧为 tv/<合集>/<剧名>），
+    // 否则按命名规范 `tv/<剧名>` 推导，保证同一部剧的文件聚在一起
+    const dir = (e.showDir || `${e.kind}/${showName}`).replace(/\/+$/, '');
+    const groupKey = `${showKind}|${normPathKey(dir)}`;
     let group = episodic.get(groupKey);
     if (!group) {
-      const dir = `${e.kind}/${showName}`;
       const parsed = splitTitleYear(showName);
-      // 该剧的任务记录（任务 title 可能带/不带年份，用归一化片名比对）
+      // 该剧的任务记录（任务 title 可能带/不带年份，用归一化片名比对；合集下的子剧按片名即可）
       const showTasks = tasks
-        .filter((t) => t.kind === e.kind)
+        .filter((t) => t.kind === showKind)
         .filter((t) => {
           const nt = normalizeTitle(t.title);
           return nt === normalizeTitle(showName) || nt === normalizeTitle(parsed.base) || normalizeTitle(baseNameOfShowDir(t.title)) === normalizeTitle(parsed.base);
@@ -314,11 +383,22 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       const tvNfoAbs = resolveAbs(`${dir}/tvshow.nfo`);
       if (tvNfoAbs) tvNfo = await readNfo(tvNfoAbs);
       const localPoster = posterDirMap.get(normPathKey(dir));
+      // 合集目录下的子剧若无自己的封面，回退用上级合集目录的封面（如漫威合集统一海报）。
+      // 只对「合集目录下的剧根」（dir 段数 > 2）回退，普通剧（tv/<剧名>）不跨层。
+      let fallbackPoster: string | undefined;
+      const dirSegCount = dir.split('/').length;
+      if (!localPoster && dirSegCount > 2) {
+        const parentDir = dir.slice(0, dir.lastIndexOf('/'));
+        if (isCollectionShowDirName(parentDir.split('/').pop() || '')) {
+          fallbackPoster = posterDirMap.get(normPathKey(parentDir));
+        }
+      }
       const metaActorList = metaActors(metaShow);
       const metaGenreList = metaGenres(metaShow);
       group = {
-        id: `${e.kind}:${showName}`,
-        kind: e.kind,
+        // 普通剧沿用 `<kind>:<剧名目录>`（保持已有 id 与播放历史稳定）；合集下的子剧用 `<kind>:<合集>/<剧名>`
+        id: dir === `${e.kind}/${showName}` ? `${showKind}:${showName}` : `${showKind}:${dir}`,
+        kind: showKind,
         showName,
         dir,
         title: sanitizeName(
@@ -331,7 +411,7 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
         director: metaShow.director || tvNfo?.director || undefined,
         genres: metaGenreList.length > 0 ? metaGenreList : (tvNfo?.genres ?? []),
         area: metaShow.area || tvNfo?.country || undefined,
-        posterUrl: pickPosterUrl(localPoster, metaShow.cover),
+        posterUrl: pickPosterUrl(localPoster || fallbackPoster, metaShow.cover),
         updatedAt: undefined,
         size: 0,
         episodes: [],

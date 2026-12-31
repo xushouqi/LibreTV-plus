@@ -352,13 +352,16 @@ export const api = {
       { method: 'POST' }
     ),
 
-  /** 修改运行时入库设置（并发数 1-10）；写盘并立即按新并发调度排队任务 */
-  libraryUpdateSettings: (payload: { concurrency: number }) =>
-    request<{ concurrency: number; running: number; min: number; max: number }>('/api/library/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }),
+  /** 修改运行时入库设置（并发数 1-10 / 自动补海报开关）；写盘并立即生效 */
+  libraryUpdateSettings: (payload: { concurrency?: number; autoPosterFill?: boolean }) =>
+    request<{ concurrency: number; running: number; autoPosterFill: boolean; min: number; max: number }>(
+      '/api/library/settings',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
 
   /** 存量媒体库文件「重建播放索引」（fMP4 → 标准 MP4）：查询进度 */
   libraryReindexStatus: () =>

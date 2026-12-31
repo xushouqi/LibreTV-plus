@@ -2,10 +2,13 @@
  * 服务端「入库」功能的配置与类型定义。
  *
  * 入库 = 服务端把某一集 HLS 流下载、转封装为 MP4，按 Jellyfin 媒体库命名规范
- * 落盘到 LIBRARY_ROOT（电影 / 剧集 / 综艺），并写入 NFO 与海报，最后通知 Jellyfin 刷新。
+ * 落盘到 LIBRARY_ROOT（电影 → movies / 剧集与综艺 → tv），并写入 NFO 与海报，最后通知 Jellyfin 刷新。
  */
 
-/** 入库类型：对应 Jellyfin 三个媒体库与 LIBRARY_ROOT 下三个目录 */
+/**
+ * 入库类型（20261231 起：电影 → movies，剧集/综艺 → tv 两个维护目录；
+ * 历史入库的 variety/ 目录仍被扫描与允许访问，不再新写入）
+ */
 export type LibraryKind = 'movie' | 'tv' | 'variety';
 
 export interface LibraryConfig {
@@ -168,12 +171,16 @@ export interface LibraryStatusResponse {
     ok?: boolean;
     error?: string;
   };
+  /** 自动补海报是否开启（后台巡检发现缺封面自动补齐；可在入库面板开关） */
+  autoPosterFill?: boolean;
 }
 
 /** 运行时设置（持久化在 <LIBRARY_DATA_DIR>/library-settings.json） */
 export interface LibrarySettings {
   /** 并发下载数 1-10；未写入文件时沿用 LIBRARY_CONCURRENCY 环境变量 */
   concurrency?: number;
+  /** 自动补海报开关（后台巡检发现缺封面自动补齐；缺省开启，LIBRARY_AUTO_POSTER=0 关闭） */
+  autoPosterFill?: boolean;
 }
 
 /**

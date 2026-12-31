@@ -74,6 +74,8 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
   /** 按片名补海报进度（缺本地封面的条目） */
   const [posterFill, setPosterFill] = useState<LibraryPosterFillState | null>(null);
   const [posterFillBusy, setPosterFillBusy] = useState(false);
+  /** 自动补全封面开关保存中 */
+  const [savingAutoPoster, setSavingAutoPoster] = useState(false);
   /** 展开/收起的剧集组键集合（默认全部收起：一部剧几十集不该把列表撑爆） */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   //xu 20261228 入库抽屉分「订阅 / 下载」两个标签页，默认打开「下载」
@@ -264,6 +266,7 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
 
   const onCancelPosterFill = async () => {
     if (posterFillBusy) return;
+
     setPosterFillBusy(true);
     try {
       const res = await api.libraryCancelPosterFill();
@@ -328,6 +331,24 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
       toast(err instanceof ApiError ? err.message : '检查订阅失败', 'error');
     } finally {
       setCheckingAll(false);
+    }
+  };
+
+  /** 自动补全封面开关：持久化到 library-settings.json，打开时立刻巡检一次 */
+  const autoPosterOn = posterFill?.autoEnabled ?? status?.autoPosterFill ?? true;
+  const onToggleAutoPoster = async (next: boolean) => {
+    if (savingAutoPoster || next === autoPosterOn) return;
+    setSavingAutoPoster(true);
+    try {
+      const res = await api.libraryUpdateSettings({ autoPosterFill: next });
+      setPosterFill((prev) => (prev ? { ...prev, autoEnabled: res.autoPosterFill } : prev));
+      setStatus((prev) => (prev ? { ...prev, autoPosterFill: res.autoPosterFill } : prev));
+      toast(res.autoPosterFill ? '已开启自动补全封面' : '已关闭自动补全封面', 'success');
+      void refresh();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '保存自动补封面设置失败', 'error');
+    } finally {
+      setSavingAutoPoster(false);
     }
   };
 
@@ -586,6 +607,40 @@ export function LibraryManager({ isOpen, onClose }: { isOpen: boolean; onClose: 
             给没有本地封面的条目按片名搜索封面（先查点播源，再兜底豆瓣），下载写入条目目录的 poster.jpg。
             已有封面的条目自动跳过；合集目录里的影片写入各自的「视频名-poster.jpg」，不会互相覆盖。
           </p>
+          {/* 自动补全封面：后台每小时巡检一次缺封面条目自动补齐；搜不到的条目冷却 12 小时后再试 */}
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/40">
+            <div className="min-w-0 space-y-0.5">
+              <span className="text-xs text-content">自动补全封面</span>
+              <p className="text-xs text-faint leading-relaxed">
+                每小时自动巡检缺封面条目并补齐；搜不到的条目冷却 12 小时后重试。
+                {autoPosterOn && posterFill?.nextCheckAt
+                  ? `下次巡检 ${new Date(posterFill.nextCheckAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+                  : ''}
+                {autoPosterOn && posterFill?.retryAt && Object.keys(posterFill.retryAt).length > 0
+                  ? `，${Object.keys(posterFill.retryAt).length} 条在冷却中`
+                  : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoPosterOn}
+              aria-label="自动补全封面"
+              disabled={savingAutoPoster}
+              onClick={() => void onToggleAutoPoster(!autoPosterOn)}
+              className={cn(
+                'relative shrink-0 w-10 h-5 rounded-full transition-colors disabled:opacity-60',
+                autoPosterOn ? 'bg-accent' : 'bg-chip'
+              )}
+            >
+              <span
+                className={cn(
+                  'absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform',
+                  autoPosterOn ? 'translate-x-5' : 'translate-x-0'
+                )}
+              />
+            </button>
+          </div>
           {posterFill?.running && (
             <div className="space-y-1">
               <div className="h-1.5 rounded-full bg-chip overflow-hidden">

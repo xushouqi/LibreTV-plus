@@ -41,7 +41,7 @@ services:
       # 可选：影视榜单推荐源（60s API）实例地址，官方公共实例有限流
       # - 60S_API_BASE=https://60s.crystelf.top
       # —— 服务端「入库到 Jellyfin 媒体库」（全部可选，不设 LIBRARY_ROOT 即关闭该功能）——
-      # LIBRARY_ROOT：媒体库根目录（与 Jellyfin 容器内挂载路径一致时最省事）。子目录固定为 movies/tv/variety
+      # LIBRARY_ROOT：媒体库根目录（与 Jellyfin 容器内挂载路径一致时最省事）。电影落 movies/，剧集与综艺落 tv/（历史 variety/ 目录仍可读取）
       # - LIBRARY_ROOT=/media
       # LIBRARY_TMP_DIR：下载临时目录，必须与 LIBRARY_ROOT 同一卷（保证 rename 原子）；默认 LIBRARY_ROOT/.libretv-tmp
       # - LIBRARY_TMP_DIR=/media/.libretv-tmp

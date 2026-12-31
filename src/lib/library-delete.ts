@@ -2,6 +2,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from './library-config';
 import { isLibraryMediaPath, normalizeLibraryRelPath } from './library-file';
+import { resolveLibraryShowRoot } from './library-file';
 import { invalidateLibraryIndex } from './library-index';
 import { notifyJellyfinUpdate } from './jellyfin';
 import { buildLibraryPaths } from './library-naming';
@@ -252,9 +253,12 @@ export async function deleteLibraryMedia(body: unknown): Promise<LibraryDeleteRe
   }
 
   if (scope === 'item') {
-    // —— 剧集 / 综艺整部删除：直接删「kind/剧名目录」 ——
+    // —— 剧集 / 综艺整部删除：删「剧根目录」——
+    // 普通剧为 kind/<剧名>；合集目录下的子剧为 kind/<合集>/<剧名>（只删该子剧，不动合集里的其它剧）
     if (segments.length < 3) throw new Error('非法的媒体库文件路径');
-    const showRel = `${segments[0]}/${segments[1]}`;
+    const rootInfo = resolveLibraryShowRoot(relPath);
+    const showRel = rootInfo?.rootRel || `${segments[0]}/${segments[1]}`;
+    const showName = rootInfo?.showName || segments[1];
     const showAbs = resolveInsideRoot(root, showRel);
     const files: DeletedFileInfo[] = [];
     await collectFilesRecursive(showAbs, showRel, files);
@@ -265,13 +269,15 @@ export async function deleteLibraryMedia(body: unknown): Promise<LibraryDeleteRe
     plan.showRel = showRel;
     return await executeDeletePlan(cfg, scope, plan, {
       taskMatcher: (t) => taskMatchesShowPrefix(t, showRel),
-      showForSubscriptions: { kind, showName: segments[1] },
+      showForSubscriptions: { kind, showName },
     });
   }
 
-  // —— 单集删除（tv / variety） ——
-  if (segments.length < 4) throw new Error('非法的媒体库文件路径');
-  const showRel = `${segments[0]}/${segments[1]}`;
+  // —— 单集删除（tv / variety）：`tv/<剧名>/<文件>.mp4`、`tv/<剧名>/<子目录>/<文件>.mp4`
+  //    与合集目录下的 `tv/<合集>/<剧名>/...` 都允许（最少 3 段） ——
+  if (segments.length < 3) throw new Error('非法的媒体库文件路径');
+  const showRoot = resolveLibraryShowRoot(relPath);
+  const showRel = showRoot?.rootRel || `${segments[0]}/${segments[1]}`;
   const showAbs = resolveInsideRoot(root, showRel);
   plan.videoPaths.push(relPath);
   const fileStat = await fsp.stat(fileAbs).catch(() => null);

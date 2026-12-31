@@ -43,6 +43,8 @@ export interface LibraryStatus {
   running: number;
   tasks: number;
   jellyfin: { configured: boolean; url: string; ok?: boolean; error?: string };
+  /** 自动补海报是否开启（后台巡检发现缺封面自动补齐；可在入库面板开关） */
+  autoPosterFill?: boolean;
 }
 
 /** 存量文件「重建播放索引」进度（GET/POST/DELETE /api/library/reindex） */
@@ -85,6 +87,14 @@ export interface LibraryPosterFillState {
   startedAt: number | null;
   finishedAt: number | null;
   errors: Array<{ path: string; message: string }>;
+  /** 本次是否由后台自动巡检触发 */
+  trigger?: 'manual' | 'auto';
+  /** 自动巡检开关当前是否开启（缺省开启；可在入库面板关闭） */
+  autoEnabled?: boolean;
+  /** 已尝试但搜不到/下载失败的条目（相对目录或路径）→ 上次尝试时间（毫秒） */
+  retryAt?: Record<string, number>;
+  /** 下一次后台自动巡检的预定时间（毫秒）；未启用调度时缺省 */
+  nextCheckAt?: number | null;
 }
 
 /** 并发数范围（入库页「同时下载」1-10，与服务端 library-types 保持一致） */

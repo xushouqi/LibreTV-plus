@@ -26,12 +26,62 @@ export interface PosterQuery {
   year?: string;
   /** 条目类型：用于给匹配结果加分（电影优先「电影/片」类，剧集期优先「剧/综艺/动漫」类） */
   kind?: LibraryKind;
+  /** 备选检索片名（片名清洗后的候选，主片名搜不到时依次再试；见 posterQueryVariants） */
+  candidates?: string[];
+}
+
+/**
+ * 由媒体库目录名/片名生成「海报检索片名」候选（按可靠度从高到低去重）：
+ * 人工整理的目录名常带英文名、年份、合集/季数尾巴，直接搜会一无所获。
+ * 例：「老友记.Friends」→「老友记」；「小谢尔顿 S1-S7 七季合集」→「小谢尔顿」；
+ *     「基地第三季」→「基地」；「绝命毒师全5季+电影续命之徒」→「绝命毒师」；
+ *     「1995.EVA 新世纪福音战士.95版+…」→「新世纪福音战士」。
+ * 只做片名清洗，不改变匹配口径（仍由 scoreTitle 判定相关性）。
+ */
+export function posterQueryVariants(rawTitle: string): string[] {
+  const raw = (rawTitle || '').trim();
+  if (!raw) return [];
+  const out: string[] = [];
+  const push = (s: string) => {
+    const t = (s || '').replace(/\s+/g, ' ').trim();
+    if (t && !out.includes(t)) out.push(t);
+  };
+  push(raw);
+  const cleaned = raw
+    .replace(/^\s*(?:19|20)\d{2}\s*[.\-_]\s*/, '') // 前导年份：1995.EVA…
+    .replace(/\s*[（(]\s*(?:19|20)\d{2}\s*[)）]\s*$/, '') // 末尾年份：（2026）
+    .trim();
+  push(cleaned);
+  // 合集/季数/续集说明尾巴
+  const noPack = cleaned
+    .replace(/\s*(?:S\d{1,2}\s*[-~]\s*S?\d{1,2})?\s*(?:[0-9一二三四五六七八九十]+季)?\s*(?:合集|全集|套装|系列)\s*$/i, '')
+    .replace(/\s*全\s*\d+\s*季.*$/u, '')
+    .replace(/\s*\+\s*电影.*$/u, '')
+    .replace(/\s*S\d{1,2}(?:\s*[-~]\s*S?\d{1,2})?\s*$/i, '')
+    .replace(/\s*第\s*[0-9一二三四五六七八九十]+\s*季\s*$/u, '')
+    .trim();
+  push(noPack);
+  // 「中文名.英文名」/「中文名.版本说明」：取第一段中文
+  const parts = noPack
+    .split(/\s*[.|｜]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cjkPart = parts.find((p) => /[\u4e00-\u9fff]/.test(p));
+  if (cjkPart) {
+    push(cjkPart);
+    // 「EVA 新世纪福音战士」这类中文前带英文缩写：去掉前导拉丁串再试一次
+    const pureCjk = cjkPart.replace(/^[A-Za-z0-9\s:：\-_]+(?=[\u4e00-\u9fff])/, '').trim();
+    if (pureCjk && pureCjk !== cjkPart) push(pureCjk);
+  }
+  return out.slice(0, 5);
 }
 
 /** 一次「按片名找封面」的结果：封面地址 + 请求失败的源 key（供外层做熔断） */
 export interface PosterSearchResult {
   coverUrl: string | null;
   failedSourceKeys: string[];
+  /** 实际命中的检索片名（用了备选片名时与 query.title 不同） */
+  matchedTitle?: string;
 }
 
 /** 点播源搜索超时（毫秒） */
@@ -209,44 +259,85 @@ export async function searchPosterFromDouban(
 export async function searchPosterCover(
   query: PosterQuery,
   sources: SourceConfig[],
-  opts: { signal?: AbortSignal; skipSourceKeys?: Set<string>; timeoutMs?: number } = {}
+  opts: {
+    signal?: AbortSignal;
+    skipSourceKeys?: Set<string>;
+    timeoutMs?: number;
+    /** 备选检索片名（清洗后的片名候选，主片名搜不到时按顺序再试） */
+    fallbackTitles?: string[];
+  } = {}
 ): Promise<PosterSearchResult> {
   const failedSourceKeys: string[] = [];
   const timeoutMs = opts.timeoutMs ?? SOURCE_SEARCH_TIMEOUT_MS;
   const title = (query.title || '').trim();
   if (!title) return { coverUrl: null, failedSourceKeys };
 
-  for (const source of sources) {
-    if (opts.signal?.aborted) break;
-    if (!source?.url || !/^https?:\/\//i.test(source.url)) continue;
-    if (source.isAdult) continue;
-    if (opts.skipSourceKeys?.has(source.key)) continue;
-    try {
-      const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&wd=${encodeURIComponent(title)}`;
-      const res = await fetchUpstream(api, {
-        timeoutMs,
-        headers: cmsRequestHeaders(),
-        signal: opts.signal,
-      });
-      if (!res.ok) {
+  // 候选片名：主片名优先，其次备选（去重、去空）
+  const titles: string[] = [title];
+  for (const t of opts.fallbackTitles || []) {
+    const v = (t || '').trim();
+    if (v && !titles.includes(v)) titles.push(v);
+  }
+
+  const trySources = async (candidateTitle: string): Promise<string | null> => {
+    const candidateQuery: PosterQuery = { ...query, title: candidateTitle };
+    for (const source of sources) {
+      if (opts.signal?.aborted) break;
+      if (!source?.url || !/^https?:\/\//i.test(source.url)) continue;
+      if (source.isAdult) continue;
+      if (opts.skipSourceKeys?.has(source.key)) continue;
+      try {
+        const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&wd=${encodeURIComponent(candidateTitle)}`;
+        const res = await fetchUpstream(api, {
+          timeoutMs,
+          headers: cmsRequestHeaders(),
+          signal: opts.signal,
+        });
+        if (!res.ok) {
+          failedSourceKeys.push(source.key);
+          continue;
+        }
+        const data: unknown = await res.json();
+        const list = parseSearchList(data, source);
+        const best = pickBestSearchResult(list, candidateQuery);
+        const pic = (best?.pic || '').trim();
+        if (best && /^https?:\/\//i.test(pic)) return pic;
+      } catch {
+        // 网络错误 / 超时 / JSON 解析失败：记入失败源，继续尝试下一个
         failedSourceKeys.push(source.key);
-        continue;
       }
-      const data: unknown = await res.json();
-      const list = parseSearchList(data, source);
-      const best = pickBestSearchResult(list, query);
-      const pic = (best?.pic || '').trim();
-      if (best && /^https?:\/\//i.test(pic)) {
-        return { coverUrl: pic, failedSourceKeys };
-      }
-    } catch {
-      // 网络错误 / 超时 / JSON 解析失败：记入失败源，继续尝试下一个
-      failedSourceKeys.push(source.key);
+    }
+    return null;
+  };
+
+  for (const candidateTitle of titles) {
+    if (opts.signal?.aborted) break;
+    const hit = await trySources(candidateTitle);
+    if (hit) {
+      return {
+        coverUrl: hit,
+        failedSourceKeys,
+        ...(candidateTitle !== title ? { matchedTitle: candidateTitle } : {}),
+      };
     }
   }
   if (opts.signal?.aborted) return { coverUrl: null, failedSourceKeys };
-  const douban = await searchPosterFromDouban(query, { signal: opts.signal, timeoutMs: DOUBAN_SUGGEST_TIMEOUT_MS });
-  return { coverUrl: douban, failedSourceKeys };
+  // 点播源全部没结果 → 豆瓣 suggest 兜底（同样按候选片名顺序试）
+  for (const candidateTitle of titles) {
+    if (opts.signal?.aborted) break;
+    const douban = await searchPosterFromDouban(
+      { ...query, title: candidateTitle },
+      { signal: opts.signal, timeoutMs: DOUBAN_SUGGEST_TIMEOUT_MS }
+    );
+    if (douban) {
+      return {
+        coverUrl: douban,
+        failedSourceKeys,
+        ...(candidateTitle !== title ? { matchedTitle: candidateTitle } : {}),
+      };
+    }
+  }
+  return { coverUrl: null, failedSourceKeys };
 }
 
 /** 取 URL 的 host（非法 URL 返回空串） */

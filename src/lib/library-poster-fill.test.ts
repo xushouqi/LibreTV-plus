@@ -56,10 +56,14 @@ vi.mock('./library-service', () => ({
 
 const {
   cancelLibraryPosterFill,
+  ensureAutoPosterFillScheduler,
   findExistingPoster,
   getLibraryPosterFillStatus,
   planPosterTargets,
+  runAutoPosterFillCheck,
+  scheduleAutoPosterFillQuickCheck,
   startLibraryPosterFill,
+  stopAutoPosterFillScheduler,
 } = await import('./library-poster-fill');
 import type { LibraryBrowseItem } from './library-types';
 
@@ -128,14 +132,26 @@ beforeEach(async () => {
   upstream.onSearch = null;
   upstream.doubanDelayMs = 0;
   const g = globalThis as unknown as Record<string, unknown>;
+  stopAutoPosterFillScheduler();
   delete g['__libretv_library_index__'];
   delete g['__libretv_library_poster_fill__'];
+  delete g['__libretv_library_settings__'];
+  delete process.env.LIBRARY_AUTO_POSTER;
+  delete process.env.LIBRARY_POSTER_RETRY_COOLDOWN_MS;
+  delete process.env.LIBRARY_AUTO_POSTER_INTERVAL_MS;
+  delete process.env.LIBRARY_AUTO_POSTER_STARTUP_DELAY_MS;
 });
 
 afterEach(async () => {
   const g = globalThis as unknown as Record<string, unknown>;
+  stopAutoPosterFillScheduler();
   delete g['__libretv_library_index__'];
   delete g['__libretv_library_poster_fill__'];
+  delete g['__libretv_library_settings__'];
+  delete process.env.LIBRARY_AUTO_POSTER;
+  delete process.env.LIBRARY_POSTER_RETRY_COOLDOWN_MS;
+  delete process.env.LIBRARY_AUTO_POSTER_INTERVAL_MS;
+  delete process.env.LIBRARY_AUTO_POSTER_STARTUP_DELAY_MS;
   delete process.env.LIBRARY_ROOT;
   delete process.env.LIBRARY_DATA_DIR;
   delete process.env.LIBRARY_MIN_FREE_GB;
@@ -206,7 +222,45 @@ describe('planPosterTargets', () => {
       { dir: 'movies', stem: '独居女孩', title: '独居女孩' },
       { dir: 'tv/两京十五日 (2026)', stem: undefined, title: '两京十五日' },
     ]);
-    expect(targets[4].query).toEqual({ title: '两京十五日', year: undefined, kind: 'tv' });
+    expect(targets[4].query).toEqual({
+      title: '两京十五日',
+      year: undefined,
+      kind: 'tv',
+      candidates: ['两京十五日'],
+    });
+  });
+
+  it('合集目录下的子剧海报写到子剧目录（tv/<合集>/<剧名>），不写到合集根', () => {
+    const items: LibraryBrowseItem[] = [
+      browseItem({
+        kind: 'tv',
+        title: '鹰眼',
+        episodes: [
+          {
+            episode: 1,
+            season: 1,
+            url: '',
+            outputPath: 'tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mp4',
+            size: 1,
+          },
+        ],
+      }),
+      browseItem({
+        kind: 'tv',
+        title: '安娜',
+        episodes: [
+          {
+            episode: 1,
+            season: 1,
+            url: '',
+            outputPath: 'tv/安娜/8集版/Anna.S01E01.mp4',
+            size: 1,
+          },
+        ],
+      }),
+    ];
+    const targets = planPosterTargets(items);
+    expect(targets.map((t) => t.dir)).toEqual(['tv/漫威宇宙系列剧集合集/鹰眼', 'tv/安娜']);
   });
 
   it('已有本地封面的跳过；外链封面不算本地封面；force 时全部重抓', () => {
@@ -351,5 +405,122 @@ describe('library-poster-fill 端到端', () => {
     process.env.LIBRARY_ROOT = root;
     const s = cancelLibraryPosterFill();
     expect(s.running).toBe(false);
+  });
+
+  it('片名候选：目录名「老友记.Friends」搜不到时按「老友记」检索并补上封面', async () => {
+    await write('tv/老友记.Friends/老友记第1季/S01E01.mp4');
+    upstream.onSearch = (wd) => {
+      if (wd === '老友记') {
+        return [{ vod_id: '1', vod_name: '老友记', vod_pic: 'https://img.test/friends.jpg', vod_year: '1994' }];
+      }
+      return [];
+    };
+    startLibraryPosterFill();
+    await waitIdle();
+    const state = getLibraryPosterFillStatus();
+    expect(state.fixed).toBe(1);
+    expect(await exists('tv/老友记.Friends/poster.jpg')).toBe(true);
+    expect(upstream.calls.some((u) => decodeURIComponent(u).includes('wd=老友记'))).toBe(true);
+  });
+});
+
+describe('自动补全封面巡检', () => {
+  it('runAutoPosterFillCheck 自动启动补海报，并标记 trigger=auto', async () => {
+    await write('movies/缺封面 (2024)/缺封面 (2024).mp4');
+    const started = await runAutoPosterFillCheck();
+    expect(started).toBe(true);
+    await waitIdle();
+    const state = getLibraryPosterFillStatus();
+    expect(state.trigger).toBe('auto');
+    expect(state.fixed).toBe(1);
+    expect(state.autoEnabled).toBe(true);
+    expect(await exists('movies/缺封面 (2024)/poster.jpg')).toBe(true);
+  });
+
+  it('搜不到的条目进入冷却：冷却期内自动巡检不再重复请求上游，冷却过期后再试', async () => {
+    await write('movies/搜不到 (2024)/搜不到 (2024).mp4');
+    upstream.searchOk = false;
+    process.env.LIBRARY_POSTER_RETRY_COOLDOWN_MS = '60000';
+    await runAutoPosterFillCheck();
+    await waitIdle();
+    let state = getLibraryPosterFillStatus();
+    expect(state.failed).toBe(1);
+    expect(Object.keys(state.retryAt || {})).toEqual(['movies/搜不到 (2024)|']);
+
+    // 冷却期内再巡检：目标被跳过，上游请求数不增加
+    const callsAfterFirst = upstream.calls.length;
+    await runAutoPosterFillCheck();
+    await waitIdle();
+    state = getLibraryPosterFillStatus();
+    expect(state.total).toBe(0);
+    expect(upstream.calls.length).toBe(callsAfterFirst);
+
+    // 冷却过期后恢复重试（改为可搜到 → 补上）
+    process.env.LIBRARY_POSTER_RETRY_COOLDOWN_MS = '0';
+    upstream.searchOk = true;
+    await runAutoPosterFillCheck();
+    await waitIdle();
+    state = getLibraryPosterFillStatus();
+    expect(state.fixed).toBe(1);
+    expect(await exists('movies/搜不到 (2024)/poster.jpg')).toBe(true);
+  });
+
+  it('LIBRARY_AUTO_POSTER=0 时自动巡检不启动；状态里 autoEnabled=false', async () => {
+    await write('movies/缺封面 (2024)/缺封面 (2024).mp4');
+    process.env.LIBRARY_AUTO_POSTER = '0';
+    expect(await runAutoPosterFillCheck()).toBe(false);
+    expect(getLibraryPosterFillStatus().running).toBe(false);
+    expect(getLibraryPosterFillStatus().autoEnabled).toBe(false);
+    expect(await exists('movies/缺封面 (2024)/poster.jpg')).toBe(false);
+  });
+
+  it('运行时开关 autoPosterFill 持久化写盘且保留已有并发设置字段', async () => {
+    const cfg = await import('./library-config');
+    await fsp.writeFile(
+      path.join(dataDir, 'library-settings.json'),
+      JSON.stringify({ concurrency: 4 }),
+      'utf8'
+    );
+    expect(await cfg.setAutoPosterFill(false)).toBe(false);
+    expect(cfg.isAutoPosterFillEnabled()).toBe(false);
+    const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-settings.json'), 'utf8'));
+    expect(onDisk).toEqual({ concurrency: 4, autoPosterFill: false });
+    // 改回并发数也不能把 autoPosterFill 冲掉
+    await cfg.setRuntimeConcurrency(2);
+    const onDisk2 = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-settings.json'), 'utf8'));
+    expect(onDisk2).toEqual({ concurrency: 2, autoPosterFill: false });
+    await cfg.setAutoPosterFill(true);
+    expect(cfg.isAutoPosterFillEnabled()).toBe(true);
+  });
+
+  it('调度器幂等创建定时器并暴露 nextCheckAt；stop 后清空', () => {
+    process.env.LIBRARY_AUTO_POSTER_INTERVAL_MS = '600000';
+    process.env.LIBRARY_AUTO_POSTER_STARTUP_DELAY_MS = '600000';
+    ensureAutoPosterFillScheduler();
+    const first = getLibraryPosterFillStatus().nextCheckAt;
+    expect(typeof first).toBe('number');
+    expect(first!).toBeGreaterThan(Date.now());
+    ensureAutoPosterFillScheduler(); // 幂等：nextCheckAt 不被重置
+    expect(getLibraryPosterFillStatus().nextCheckAt).toBe(first);
+    stopAutoPosterFillScheduler();
+    expect(getLibraryPosterFillStatus().nextCheckAt).toBeNull();
+  });
+
+  it('scheduleAutoPosterFillQuickCheck 在关闭自动巡检时不触发；开启时延迟触发', async () => {
+    await write('movies/缺封面 (2024)/缺封面 (2024).mp4');
+    process.env.LIBRARY_AUTO_POSTER = '0';
+    scheduleAutoPosterFillQuickCheck(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await exists('movies/缺封面 (2024)/poster.jpg')).toBe(false);
+
+    delete process.env.LIBRARY_AUTO_POSTER;
+    scheduleAutoPosterFillQuickCheck(0);
+    await waitIdle(3000);
+    // 等定时器回调真正跑起来并完成
+    const start = Date.now();
+    while (Date.now() - start < 3000 && !(await exists('movies/缺封面 (2024)/poster.jpg'))) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(await exists('movies/缺封面 (2024)/poster.jpg')).toBe(true);
   });
 });

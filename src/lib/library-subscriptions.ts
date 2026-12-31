@@ -213,7 +213,9 @@ async function collectExistingEpisodes(
   }
   const index = await getLibraryIndex();
   for (const e of index) {
-    if (e.kind !== kind || e.season !== season || e.episode <= 0) continue;
+    // 20261231：综艺与剧集同存 tv/ 目录，目录扫描只能得到 tv，综艺订阅需同时接受 tv 目录条目
+    const kindOk = e.kind === kind || (kind === 'variety' && e.kind === 'tv');
+    if (!kindOk || e.season !== season || e.episode <= 0) continue;
     if (normalizeShowTitle(e.baseName) !== titleKey) continue;
     set.add(e.episode);
   }
@@ -314,7 +316,8 @@ export async function removeSubscriptionsForShow(kind: LibraryKind, showName: st
   const removed: LibrarySubscription[] = [];
   for (let i = state.subscriptions.length - 1; i >= 0; i--) {
     const s = state.subscriptions[i];
-    if (s.kind !== kind) continue;
+    // 20261231：综艺与剧集同存 tv 目录，整剧删除时按目录只能得到 tv，需同时匹配综艺订阅
+    if (s.kind !== kind && !(kind === 'tv' && s.kind === 'variety')) continue;
     let dirName = '';
     try {
       dirName = buildLibraryPaths({ kind: s.kind, title: s.title, year: s.year, season: s.season }).showName;

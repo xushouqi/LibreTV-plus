@@ -298,6 +298,39 @@ describe('buildLibraryBrowse', () => {
     const variety = res.items.find((i) => i.id === 'variety:某综艺 (2026)')!;
     expect(variety.kind).toBe('variety');
     expect(variety.title).toBe('某综艺');
+
+    // 20261231：综艺与剧集同存 tv/ 目录时，靠任务记录反推类型（无综艺任务仍按剧集）
+    const tvDirEntries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'tv',
+        showName: '同目录综艺 (2026)',
+        baseName: '同目录综艺',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/同目录综艺 (2026)/Season 01/同目录综艺 (2026) - S01E01.mp4',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '同目录剧集 (2026)',
+        baseName: '同目录剧集',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/同目录剧集 (2026)/Season 01/同目录剧集 (2026) - S01E01.mp4',
+      }),
+    ];
+    const tvDirTasks: LibraryTask[] = [
+      task({ id: 't-var', kind: 'variety', title: '同目录综艺', year: '2026', season: 1, episode: 1 }),
+      task({ id: 't-tv', kind: 'tv', title: '同目录剧集', year: '2026', season: 1, episode: 1 }),
+    ];
+    const res2 = await buildLibraryBrowse({
+      tasks: tvDirTasks,
+      entries: tvDirEntries,
+      posters: [],
+      resolveAbs,
+      readNfo,
+    });
+    expect(res2.items.find((i) => i.title === '同目录综艺')?.kind).toBe('variety');
+    expect(res2.items.find((i) => i.title === '同目录剧集')?.kind).toBe('tv');
   });
 
   it('手动整理文件无任务记录时回退到目录名/文件名；缺号集不补空；任务有但目录漏掉的文件也会出现', async () => {
@@ -442,6 +475,106 @@ describe('buildLibraryBrowse', () => {
     expect(movie.posterUrl).toContain('folder.jpg');
     const show = res.items.find((i) => i.kind === 'tv')!;
     expect(decodeURIComponent(show.posterUrl!)).toContain('tv/安娜/poster.jpg');
+  });
+
+  it('从 tv 挪进 movies 的剧集结构（八仙）：片名「八仙！」、年份 2026、用顶层目录 poster.jpg 显示封面', async () => {
+    const res = await buildLibraryBrowse({
+      tasks: [],
+      entries: [
+        entry({
+          kind: 'movie',
+          showName: '八仙！ (2026)',
+          outputPath: 'movies/八仙！ (2026)/Season 01/八仙！ (2026) - S01E01.mp4',
+          posterPath: 'movies/八仙！ (2026)/poster.jpg',
+        }),
+      ],
+      posters: [{ dir: 'movies/八仙！ (2026)', relPath: 'movies/八仙！ (2026)/poster.jpg' }],
+      resolveAbs,
+      readNfo,
+    });
+    const movie = res.items.find((i) => i.kind === 'movie')!;
+    expect(movie.title).toBe('八仙！');
+    expect(movie.year).toBe('2026');
+    expect(movie.posterUrl).toBe(
+      '/api/library/poster?path=' + encodeURIComponent('movies/八仙！ (2026)/poster.jpg')
+    );
+  });
+
+  it('合集目录下的多部剧各自成条（不再混成一部剧互相覆盖集号）', async () => {
+    // tv/漫威宇宙系列剧集合集/ 下每个子目录各是一部剧
+    const entries: LibraryIndexEntry[] = [
+      entry({
+        kind: 'tv',
+        showName: '假如',
+        showDir: 'tv/漫威宇宙系列剧集合集/假如',
+        baseName: '假如',
+        season: 2,
+        episode: 1,
+        outputPath: 'tv/漫威宇宙系列剧集合集/假如/假如 S02/What If S02E01.VINEnc.mp4',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '鹰眼',
+        showDir: 'tv/漫威宇宙系列剧集合集/鹰眼',
+        baseName: '鹰眼',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mp4',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '鹰眼',
+        showDir: 'tv/漫威宇宙系列剧集合集/鹰眼',
+        baseName: '鹰眼',
+        season: 1,
+        episode: 2,
+        outputPath: 'tv/漫威宇宙系列剧集合集/鹰眼/S01E02.mp4',
+      }),
+      // 普通剧（无 showDir 的旧索引条目也要能兜底推导）
+      entry({
+        kind: 'tv',
+        showName: '安娜',
+        baseName: '安娜',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/安娜/8集版/Anna.S01E01.mp4',
+      }),
+      // 合集下同名两集（不同剧同季同集号）不应互相覆盖
+      entry({
+        kind: 'tv',
+        showName: '洛基',
+        showDir: 'tv/漫威宇宙系列剧集合集/洛基',
+        baseName: '洛基',
+        season: 2,
+        episode: 1,
+        outputPath: 'tv/漫威宇宙系列剧集合集/洛基/洛基 S02/S02E01.mp4',
+      }),
+    ];
+    const res = await buildLibraryBrowse({
+      tasks: [],
+      entries,
+      posters: [{ dir: 'tv/漫威宇宙系列剧集合集', relPath: 'tv/漫威宇宙系列剧集合集/poster.jpg' }],
+      resolveAbs,
+      readNfo,
+    });
+    // 假如、鹰眼、安娜、洛基 各一条
+    expect(res.stats.shows).toBe(4);
+    const whatIf = res.items.find((i) => i.title === '假如')!;
+    expect(whatIf.id).toBe('tv:tv/漫威宇宙系列剧集合集/假如');
+    expect(whatIf.episodes.map((e) => `${e.season}-${e.episode}`)).toEqual(['2-1']);
+    // 合集子剧无自己的封面时，回退使用上级合集目录的封面
+    expect(decodeURIComponent(whatIf.posterUrl || '')).toContain('tv/漫威宇宙系列剧集合集/poster.jpg');
+
+    const hawkeye = res.items.find((i) => i.title === '鹰眼')!;
+    expect(hawkeye.episodes.map((e) => e.episode)).toEqual([1, 2]);
+
+    const anna = res.items.find((i) => i.title === '安娜')!;
+    expect(anna.id).toBe('tv:安娜');
+    expect(anna.episodes).toHaveLength(1);
+
+    const loki = res.items.find((i) => i.title === '洛基')!;
+    expect(loki.id).toBe('tv:tv/漫威宇宙系列剧集合集/洛基');
+    expect(loki.episodes).toHaveLength(1);
   });
 
   it('排序：最近更新倒序', async () => {

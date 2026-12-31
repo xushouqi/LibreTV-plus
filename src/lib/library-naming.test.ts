@@ -66,11 +66,11 @@ describe('buildLibraryPaths', () => {
     expect(p.relNfoFile).toBe('tv/三体 (2023)/Season 01/三体 (2023) - S01E05.nfo');
   });
 
-  it('综艺路径：variety/节目名 (年份)/Season 01/节目名 - S01E01.mp4', () => {
+  it('综艺路径（20261231 起与剧集同存 tv 目录）：tv/节目名 (年份)/Season 01/节目名 - S01E01.mp4', () => {
     const p = buildLibraryPaths({ kind: 'variety', title: '欢乐喜剧人', year: '2024', season: 2, episode: 18 });
     expect(p.episodic).toBe(true);
-    expect(p.relDir).toBe('variety/欢乐喜剧人 (2024)/Season 02');
-    expect(p.relVideoFile).toBe('variety/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.mp4');
+    expect(p.relDir).toBe('tv/欢乐喜剧人 (2024)/Season 02');
+    expect(p.relVideoFile).toBe('tv/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.mp4');
   });
 
   it('非法集号回落为 1', () => {

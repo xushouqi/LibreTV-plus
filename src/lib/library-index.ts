@@ -1,7 +1,13 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getLibraryConfig, isLibraryEnabled } from './library-config';
-import { isLibraryPosterFileName, isVideoStemPosterFileName, videoStemOf } from './library-file';
+import {
+  isCollectionShowDirName,
+  isLibraryPosterFileName,
+  isSeasonOrEditionDirName,
+  isVideoStemPosterFileName,
+  videoStemOf,
+} from './library-file';
 import type { LibraryKind } from './library-types';
 
 /**
@@ -20,13 +26,22 @@ import type { LibraryKind } from './library-types';
  *   - movies 允许递归子目录（合集目录如 `movies/漫威宇宙电影系列合集/第1阶段 无限传奇/01.钢铁侠.mp4`），
  *     也允许直接放在 movies 根目录的散文件；
  *   - 剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`），只要 mp4 文件名里带 SxxExx 就能识别季集
- *     （没有 Season NN 时季号取文件名里的）。
+ *     （没有 Season NN 时季号取文件名里的）；
+ *   - 剧集/综艺的「合集目录」（如 `tv/漫威宇宙系列剧集合集/` 下每个子目录各是一部不同的剧）：
+ *     顶层目录是合集名时，一级子目录各算一部独立的剧（showName / showDir 指向子目录），
+ *     不再把合集下所有剧的集数混成一部剧互相覆盖。分季目录（Season 01 / 第1季 / 洛基 S01）
+ *     与版本目录（8集版 / 1080P 版 等）不当作独立剧拆分。
  */
 
 export interface LibraryIndexEntry {
   kind: LibraryKind;
   /** 目录名（展示名，可能带年份后缀，如「三体 (2023)」；电影为相对 movies 的目录名，顶层散文件为空串） */
   showName: string;
+  /**
+   * 剧集/综艺「剧根目录」相对 LIBRARY_ROOT 的路径：普通剧目录为 `tv/<剧名>`，
+   * 合集目录下的剧为 `tv/<合集>/<剧名>`；缺省时按 `${kind}/${showName}` 推导。电影条目不用此字段。
+   */
+  showDir?: string;
   /** 去掉年份后缀的归一化片名（用于与播放页标题匹配） */
   baseName: string;
   /** 季号（电影为 0） */
@@ -61,6 +76,8 @@ interface IndexCache {
 const GLOBAL_KEY = '__libretv_library_index__';
 const TTL_MS = 15_000;
 const EPISODE_RE = /S(\d{1,3})E(\d{1,4})/i;
+/** 剧集结构被挪进 movies 时的分季子目录名（Season 01 / S01 / 第1季） */
+const SEASON_SUBDIR_RE = /^(?:Season\s*\d{1,3}|S\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)$/i;
 /** movies 递归深度上限（避免深目录拖慢扫描） */
 const MOVIES_MAX_DEPTH = 4;
 /** tv/variety 剧名目录内递归深度上限 */
@@ -119,6 +136,9 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
       if (it.isDirectory()) dirHasSubdir = true;
       else if (it.isFile() && /\.mp4$/i.test(it.name)) mp4Count += 1;
     }
+    // 目录级封面（poster/folder）只登记在非 movies 根目录这一层：
+    // movies 根目录的 poster.jpg/poster.jpg 不放行（避免一张根目录封面被套给所有散文件，
+    // 每部散文件应各有自己的 <视频基名>-poster.jpg）。
     if (relDir) {
       const found = items.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
       if (found) {
@@ -128,18 +148,30 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
     }
     // 该目录是「独立影片目录」（无子目录、只有一部 mp4）时，才向子级传递目录级封面
     const singleMovieDir = !dirHasSubdir && mp4Count === 1;
+    // 剧集结构被挪进 movies 的目录（如 movies/八仙！ (2026)/Season 01/SxxExx.mp4、带 tvshow.nfo 或
+    // 目录里直接是 SxxExx 命名的 mp4）：目录名自身就是片名，目录级 poster.jpg 就是这部剧的封面，
+    // 必须下传给下层 Season 目录里的 mp4（否则封面只在顶层，mp4 拿不到 → 媒体库显示占位图）。
+    const isShowRootDir =
+      depth >= 1 &&
+      (items.some((it) => it.isFile() && /^tvshow\.nfo$/i.test(it.name)) ||
+        items.some((it) => it.isDirectory() && SEASON_SUBDIR_RE.test(it.name)) ||
+        items.some((it) => it.isFile() && /\.mp4$/i.test(it.name) && EPISODE_RE.test(it.name)));
+    // 目录级封面可下传给子级/本级 mp4 的条件
+    const inheritDirPoster = singleMovieDir || isShowRootDir;
     for (const item of items) {
       if (item.name.startsWith('.')) continue;
       const abs = path.join(absDir, item.name);
       if (item.isDirectory()) {
         if (depth < MOVIES_MAX_DEPTH) {
-          // showName 只在进入 movies 下第一层目录时定一次（顶层影片目录名），深层子目录沿用
+          // 剧集结构（Season 01 / S01 / SxxExx 文件）被挪进 movies 的目录名（如「八仙！ (2026)」）
+          // 自身就是片名，不能被下层 Season 目录名覆盖
+          const nestedShowName = showName || item.name;
           await walkMovies(
             abs,
             relDir ? `${relDir}/${item.name}` : item.name,
-            showName || item.name,
+            nestedShowName,
             depth + 1,
-            singleMovieDir ? currentDirPoster : undefined
+            inheritDirPoster ? currentDirPoster : undefined
           );
         }
         continue;
@@ -150,12 +182,14 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
       const relPath = `${relDir ? `${relDir}/` : ''}${item.name}`;
       // 展示名：有影片目录时用顶层影片目录名；顶层散文件用文件名（去扩展名）
       const displayName = showName || item.name.replace(/\.mp4$/i, '');
-      // 视频同名封面（<视频基名>-poster.jpg / -folder.jpg）优先于目录级封面
+      // 视频同名封面（<视频基名>-poster.jpg / -folder.jpg）优先于目录级封面。
+      // 即使所在目录是「单片目录」也优先认同名封面：目录里可能同时有 tvshow.nfo + 剧目录级的
+      // poster.jpg（旧剧集目录挪进 movies 的情况），此时该目录形如剧根，stored 的 poster.jpg 就是正主。
       const stem = videoStemOf(item.name);
       const stemPoster = items.find((it) => it.isFile() && isVideoStemPosterFileName(it.name, stem));
       const posterRel = stemPoster
         ? `movies/${relDir ? `${relDir}/` : ''}${stemPoster.name}`
-        : singleMovieDir
+        : inheritDirPoster
           ? currentDirPoster
           : undefined;
       entries.push({
@@ -175,52 +209,97 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
   await walkMovies(path.join(root, 'movies'), '', '', 0, undefined);
 
   // —— 剧集 / 综艺：tv|variety/<片名 (年份)>/[任意子目录/]文件 SxxExx.mp4 ——
+  // 合集目录（如 tv/漫威宇宙系列剧集合集/）下每个一级子目录各算一部独立的剧；
+  // 分季目录（Season 01 / 第1季 / 洛基 S01）与版本目录（8集版 等）仍属于同一部剧。
+  type RawEpFile = { relDir: string; name: string; abs: string };
+
+  /** 递归收集目录下的 mp4（限 SHOW_MAX_DEPTH 层，避免深目录拖慢扫描） */
+  const collectMp4 = async (dir: string): Promise<RawEpFile[]> => {
+    const files: RawEpFile[] = [];
+    const walk = async (cur: string, relDir: string, depth: number): Promise<void> => {
+      for (const item of await readDirSafe(cur)) {
+        if (item.name.startsWith('.')) continue;
+        const abs = path.join(cur, item.name);
+        if (item.isDirectory()) {
+          if (depth < SHOW_MAX_DEPTH) {
+            await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
+          }
+        } else if (item.isFile() && /\.mp4$/i.test(item.name)) {
+          files.push({ relDir, name: item.name, abs });
+        }
+      }
+    };
+    await walk(dir, '', 0);
+    return files;
+  };
+
+  /** 把一批 mp4 登记为「某剧的集」 */
+  const pushEpisodicEntries = async (
+    kind: LibraryKind,
+    showRel: string,
+    showName: string,
+    files: RawEpFile[]
+  ): Promise<void> => {
+    for (const f of files) {
+      const epMatch = EPISODE_RE.exec(f.name);
+      if (!epMatch) continue;
+      const stat = await fsp.stat(f.abs).catch(() => null);
+      if (!stat?.isFile()) continue;
+      // 季号优先取文件名（S01E01），其次取子目录名里的 Season NN
+      const seasonFromDir = f.relDir
+        .split('/')
+        .map((seg) => /^Season\s*(\d{1,3})$/i.exec(seg))
+        .find(Boolean);
+      entries.push({
+        kind,
+        showName,
+        showDir: showRel,
+        baseName: baseNameOfShowDir(showName),
+        season: Number(epMatch[1]) || (seasonFromDir ? Number(seasonFromDir[1]) : 1) || 1,
+        episode: Number(epMatch[2]) || 0,
+        outputPath: `${showRel}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+      });
+    }
+  };
+
+  /** 剧目录封面（目录一层）登记 */
+  const pushShowPoster = (dirItems: Array<{ isFile(): boolean; name: string }>, showRel: string): void => {
+    const showPoster = dirItems.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
+    if (showPoster) posters.push({ dir: showRel, relPath: `${showRel}/${showPoster.name}` });
+  };
+
   for (const kind of ['tv', 'variety'] as const) {
     for (const show of await readDirSafe(path.join(root, kind))) {
       if (!show.isDirectory() || show.name.startsWith('.')) continue;
       const showDir = path.join(root, kind, show.name);
       const showRel = `${kind}/${show.name}`;
-      // 递归收集该剧下的 mp4（限 SHOW_MAX_DEPTH 层，避免深目录拖慢扫描）
-      const files: Array<{ relDir: string; name: string; abs: string }> = [];
-      const walk = async (dir: string, relDir: string, depth: number): Promise<void> => {
-        const items = await readDirSafe(dir);
-        for (const item of items) {
-          if (item.name.startsWith('.')) continue;
-          const abs = path.join(dir, item.name);
-          if (item.isDirectory()) {
-            if (depth < SHOW_MAX_DEPTH) {
-              await walk(abs, relDir ? `${relDir}/${item.name}` : item.name, depth + 1);
-            }
-          } else if (item.isFile() && /\.mp4$/i.test(item.name)) {
-            files.push({ relDir, name: item.name, abs });
-          }
-        }
-      };
-      await walk(showDir, '', 0);
-      // 剧目录下的海报（剧名目录一层）
-      const dirItems = await readDirSafe(showDir);
-      const showPoster = dirItems.find((it) => it.isFile() && isLibraryPosterFileName(it.name));
-      if (showPoster) posters.push({ dir: showRel, relPath: `${showRel}/${showPoster.name}` });
-      for (const f of files) {
-        const epMatch = EPISODE_RE.exec(f.name);
-        if (!epMatch) continue;
-        const stat = await fsp.stat(f.abs).catch(() => null);
-        if (!stat?.isFile()) continue;
-        // 季号优先取文件名（S01E01），其次取子目录名里的 Season NN
-        const seasonFromDir = f.relDir
-          .split('/')
-          .map((seg) => /^Season\s*(\d{1,3})$/i.exec(seg))
-          .find(Boolean);
-        entries.push({
-          kind,
-          showName: show.name,
-          baseName: baseNameOfShowDir(show.name),
-          season: Number(epMatch[1]) || (seasonFromDir ? Number(seasonFromDir[1]) : 1) || 1,
-          episode: Number(epMatch[2]) || 0,
-          outputPath: `${showRel}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
-          size: stat.size,
-          mtimeMs: stat.mtimeMs,
-        });
+      const directItems = await readDirSafe(showDir);
+      const subDirs = directItems.filter((it) => it.isDirectory() && !it.name.startsWith('.'));
+      const directMp4 = directItems.filter((it) => it.isFile() && /\.mp4$/i.test(it.name));
+      // 合集目录判定：顶层目录带合集特征，且其下确有「非分季/版本」的子目录
+      const subShows = isCollectionShowDirName(show.name)
+        ? subDirs.filter((it) => !isSeasonOrEditionDirName(it.name))
+        : [];
+      if (subShows.length === 0) {
+        pushShowPoster(directItems, showRel);
+        await pushEpisodicEntries(kind, showRel, show.name, await collectMp4(showDir));
+        continue;
+      }
+      // 合集目录：每个子目录 = 一部独立的剧（showName/showDir 都取子目录）
+      pushShowPoster(directItems, showRel);
+      for (const sub of subShows) {
+        const subRel = `${showRel}/${sub.name}`;
+        const subDir = path.join(showDir, sub.name);
+        const subItems = await readDirSafe(subDir);
+        pushShowPoster(subItems, subRel);
+        await pushEpisodicEntries(kind, subRel, sub.name, await collectMp4(subDir));
+      }
+      // 合集根目录直接放的散文件仍归合成本身（避免丢失）
+      if (directMp4.length > 0) {
+        const rootFiles = directMp4.map((it) => ({ relDir: '', name: it.name, abs: path.join(showDir, it.name) }));
+        await pushEpisodicEntries(kind, showRel, show.name, rootFiles);
       }
     }
   }

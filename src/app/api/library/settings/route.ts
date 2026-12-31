@@ -1,25 +1,26 @@
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
-import { getLibraryConfig } from '@/lib/library-config';
+import { getLibraryConfig, isAutoPosterFillEnabled } from '@/lib/library-config';
 import { updateLibrarySettings } from '@/lib/library-service';
 import { MAX_LIBRARY_CONCURRENCY, MIN_LIBRARY_CONCURRENCY } from '@/lib/library-types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** 当前运行时设置（目前只有并发数） */
+/** 当前运行时设置：并发数 + 自动补海报开关 */
 export async function GET(req: Request) {
   const guarded = guardRequest(req);
   if (guarded) return guarded;
   const cfg = getLibraryConfig();
   return NextResponse.json({
     concurrency: cfg.concurrency,
+    autoPosterFill: isAutoPosterFillEnabled(),
     min: MIN_LIBRARY_CONCURRENCY,
     max: MAX_LIBRARY_CONCURRENCY,
   });
 }
 
-/** 修改运行时设置：{ concurrency: 1..10 }；写盘并立即按新并发调度排队任务 */
+/** 修改运行时设置：{ concurrency?: 1..10, autoPosterFill?: boolean }；写盘并立即按新并发调度排队任务 */
 export async function PUT(req: Request) {
   const guarded = guardRequest(req);
   if (guarded) return guarded;

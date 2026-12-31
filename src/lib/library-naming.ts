@@ -4,7 +4,8 @@
  * 目录结构（与 Jellyfin 官方命名一致，Jellyfin 按此自动刮削/关联）：
  *   电影：movies/片名 (年份)/片名 (年份).mp4 + movie.nfo + poster.jpg
  *   剧集：tv/剧名 (年份)/Season 01/剧名 - S01E01.mp4 + tvshow.nfo + 剧集同名 .nfo + poster.jpg
- *   综艺：variety/节目名 (年份)/Season 01/节目名 - S01E01.mp4（结构同剧集）
+ *   综艺：与剧集同存 tv/节目名 (年份)/Season 01/节目名 - S01E01.mp4（20261231 起不再单独建 variety 目录，
+ *         入库按「电影 → movies / 剧集与综艺 → tv」两分；历史 variety/ 目录仍被扫描兼容）
  */
 
 import type { LibraryKind, LibrarySourceMeta } from './library-types';
@@ -90,7 +91,8 @@ export function buildLibraryPaths(input: LibraryNamingInput): LibraryTargetPaths
   const episode = Math.max(1, Math.floor(Number(input.episode) || 1));
   const seasonDir = `Season ${pad2(season)}`;
   const base = `${showName} - S${pad2(season)}E${pad2(episode)}`;
-  const rootDir = kind === 'variety' ? 'variety' : 'tv';
+  // 20261231：电影 → movies，剧集与综艺统一 → tv（综艺不再单独落 variety 目录）
+  const rootDir = 'tv';
   return {
     relDir: `${rootDir}/${showName}/${seasonDir}`,
     relVideoFile: `${rootDir}/${showName}/${seasonDir}/${base}.mp4`,

@@ -105,11 +105,12 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
 
           {/* 桌面 / 平板：完整导航 */}
           <nav className="hidden sm:flex items-center gap-1 ml-auto">
+            {/* 首页入口放在直播左侧（2.25.29） */}
+            <HeaderLink href="/" active={pathname === '/'}>
+              首页
+            </HeaderLink>
             <HeaderLink href="/live" active={pathname === '/live'}>
               直播
-            </HeaderLink>
-            <HeaderLink href="/about" active={pathname === '/about'}>
-              关于
             </HeaderLink>
             <ThemeToggle />
             <HeaderLink href="/library" active={pathname === '/library'}>
@@ -159,11 +160,11 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
           >
             {/* 直播页顶栏有搜索框（<sm 隐藏）：这里补一个入口，进了直播页再搜频道 */}
             <div className="grid grid-cols-2 gap-1.5">
+              <MenuRow href="/" active={pathname === '/'} icon="home" onNavigate={closeMenu}>
+                首页
+              </MenuRow>
               <MenuRow href="/live" active={pathname === '/live'} icon="bolt" onNavigate={closeMenu}>
                 直播
-              </MenuRow>
-              <MenuRow href="/about" active={pathname === '/about'} icon="alert" onNavigate={closeMenu}>
-                关于
               </MenuRow>
               <MenuRow href="/library" active={pathname === '/library'} icon="film" onNavigate={closeMenu}>
                 媒体库

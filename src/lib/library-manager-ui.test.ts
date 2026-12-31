@@ -33,4 +33,13 @@ describe('入库抽屉 · 订阅/下载标签页与已完成清理', () => {
     expect(src).toContain('媒体库中已入库的视频文件、海报与 NFO 全部保留'); //xu 20261228 明确不删文件
     expect(src).toContain('清空已完成'); //xu 20261228 按钮文案
   });
+
+  it('自动补全封面开关：走 autoPosterFill 设置接口，展示下次巡检与冷却信息', () => {
+    expect(src).toContain('自动补全封面'); // 开关标题
+    expect(src).toContain('api.libraryUpdateSettings({ autoPosterFill: next })'); // 走设置接口
+    expect(src).toContain('role="switch"'); // 开关语义
+    expect(src).toContain('自动补全封面'); // aria-label
+    expect(src).toContain('posterFill.nextCheckAt'); // 下次巡检时间
+    expect(src).toContain('posterFill.retryAt'); // 失败冷却条目数
+  });
 });

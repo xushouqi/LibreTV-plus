@@ -13,13 +13,14 @@
  */
 
 import fsp from 'node:fs/promises';
-import { getLibraryConfig, isLibraryEnabled, resolveInsideRoot } from './library-config';
+import { getLibraryConfig, isAutoPosterFillEnabled, isLibraryEnabled, resolveInsideRoot } from './library-config';
 import { getLibraryIndexWithPosters, invalidateLibraryIndex } from './library-index';
 import { buildLibraryBrowse } from './library-browse';
 import { readNfoFile } from './library-nfo-read';
-import { isLibraryPosterFileName, isVideoStemPosterFileName } from './library-file';
+import { isLibraryPosterFileName, isVideoStemPosterFileName, resolveLibraryShowRoot } from './library-file';
 import {
   downloadPosterImageDetailed,
+  posterQueryVariants,
   resolvePosterSources,
   searchPosterCover,
   type PosterQuery,
@@ -45,6 +46,14 @@ export interface LibraryPosterFillState {
   finishedAt: number | null;
   /** 未能补齐的条目（附原因） */
   errors: Array<{ path: string; message: string }>;
+  /** 本次是否由后台自动巡检触发 */
+  trigger?: 'manual' | 'auto';
+  /** 自动巡检开关当前是否开启（缺省开启；可在入库面板关闭） */
+  autoEnabled?: boolean;
+  /** 已尝试但搜不到/下载失败的条目（相对目录或路径）→ 上次尝试时间（毫秒） */
+  retryAt?: Record<string, number>;
+  /** 下一次后台自动巡检的预定时间（毫秒）；未启用调度或无待补项时缺省 */
+  nextCheckAt?: number | null;
 }
 
 export interface LibraryPosterFillItem {
@@ -74,6 +83,13 @@ interface PosterFillHolder {
   state: LibraryPosterFillState;
   controller: AbortController | null;
   task: Promise<void> | null;
+  /** 自动巡检：上次搜不到/下载失败的条目 → 上次尝试时间（冷却期内不再重试，避免反复打上游） */
+  failedAt: Map<string, number>;
+  /** 自动巡检定时器与启动补检定时器（globalThis 单例，unref 不拖住进程退出） */
+  timer: ReturnType<typeof setInterval> | null;
+  catchUp: ReturnType<typeof setTimeout> | null;
+  /** 下次巡检时间（状态展示用） */
+  nextCheckAt: number | null;
 }
 
 function emptyState(): LibraryPosterFillState {
@@ -94,31 +110,52 @@ function emptyState(): LibraryPosterFillState {
 function getHolder(): PosterFillHolder {
   const g = globalThis as unknown as Record<string, PosterFillHolder | undefined>;
   if (!g[GLOBAL_KEY]) {
-    g[GLOBAL_KEY] = { state: emptyState(), controller: null, task: null };
+    g[GLOBAL_KEY] = {
+      state: emptyState(),
+      controller: null,
+      task: null,
+      failedAt: new Map(),
+      timer: null,
+      catchUp: null,
+      nextCheckAt: null,
+    };
   }
   return g[GLOBAL_KEY]!;
 }
 
 /** 当前补海报进度（不启动新任务） */
 export function getLibraryPosterFillStatus(): LibraryPosterFillState {
-  const s = getHolder().state;
-  return { ...s, errors: [...s.errors] };
+  const holder = getHolder();
+  const s = holder.state;
+  const retryAt: Record<string, number> = {};
+  for (const [k, v] of holder.failedAt) retryAt[k] = v;
+  return {
+    ...s,
+    errors: [...s.errors],
+    trigger: s.trigger,
+    autoEnabled: isAutoPosterFillEnabled(),
+    retryAt,
+    nextCheckAt: isAutoPosterFillEnabled() ? holder.nextCheckAt : null,
+  };
 }
 
-/**
- * 启动按片名补海报（幂等）：已在运行时直接返回当前状态。
- * 实际处理在后台继续，通过 getLibraryPosterFillStatus 轮询。
- */
-export function startLibraryPosterFill(opts?: { force?: boolean }): LibraryPosterFillState {
+/** 启动按片名补海报（幂等）：已在运行时直接返回当前状态；trigger 区分手动/自动巡检 */
+export function startLibraryPosterFill(opts?: {
+  force?: boolean;
+  trigger?: 'manual' | 'auto';
+  /** 自动巡检时冷却期内不重复尝试的条目（相对目录或路径） */
+  skipPaths?: Set<string>;
+}): LibraryPosterFillState {
   const holder = getHolder();
   if (holder.state.running) return getLibraryPosterFillStatus();
   if (!isLibraryEnabled()) throw new Error('服务器未启用媒体库入库（缺少 LIBRARY_ROOT 配置）');
   const state = emptyState();
   state.running = true;
   state.startedAt = Date.now();
+  state.trigger = opts?.trigger ?? 'manual';
   holder.state = state;
   holder.controller = new AbortController();
-  holder.task = runPosterFill(holder, opts?.force === true).finally(() => {
+  holder.task = runPosterFill(holder, opts?.force === true, opts?.skipPaths).finally(() => {
     holder.state.running = false;
     holder.state.finishedAt = Date.now();
     holder.state.current = null;
@@ -135,6 +172,127 @@ export function cancelLibraryPosterFill(): LibraryPosterFillState {
   const holder = getHolder();
   holder.controller?.abort(new Error('已取消'));
   return getLibraryPosterFillStatus();
+}
+
+/* ============================================================================
+ * 自动补全封面巡检（后台定时）：
+ *   进程启动后延迟补检一次，之后每小时巡检：扫出缺本地封面的条目 → 自动走补海报流程
+ *   → 成功条目立刻在媒体库页可见；搜不到/下载失败的条目进入冷却（缺省 12 小时），
+ *   冷却期内不再重复打上游，等下次巡检再试。
+ *   开关：LIBRARY_AUTO_POSTER=0 强制关闭；运行时设置 autoPosterFill 可在入库面板开关（优先于环境变量）。
+ * ========================================================================== */
+
+/** 巡检周期：缺省 1 小时（LIBRARY_AUTO_POSTER_INTERVAL_MS 覆盖，测试用） */
+const DEFAULT_AUTO_INTERVAL_MS = 60 * 60 * 1000;
+/** 部署启动后补检延迟：给任务恢复/首页让路 */
+const DEFAULT_AUTO_STARTUP_DELAY_MS = 20_000;
+/** 失败条目冷却时长：缺省 12 小时（LIBRARY_POSTER_RETRY_COOLDOWN_MS 覆盖，测试用） */
+const DEFAULT_FAILED_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const AUTO_TIMER_KEY = '__libretv_library_auto_poster_timer__';
+const AUTO_CATCHUP_KEY = '__libretv_library_auto_poster_catchup__';
+
+function autoIntervalMs(): number {
+  const raw = Number(process.env.LIBRARY_AUTO_POSTER_INTERVAL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_AUTO_INTERVAL_MS;
+}
+
+function autoStartupDelayMs(): number {
+  const raw = Number(process.env.LIBRARY_AUTO_POSTER_STARTUP_DELAY_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_AUTO_STARTUP_DELAY_MS;
+}
+
+function failedCooldownMs(): number {
+  const raw = Number(process.env.LIBRARY_POSTER_RETRY_COOLDOWN_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_FAILED_COOLDOWN_MS;
+}
+
+/**
+ * 自动巡检一次（幂等）：正在补海报时直接跳过；
+ * 只挑「缺本地封面的条目」且不在失败冷却期的目标自动补。
+ * 返回是否启动了补海报任务。
+ */
+export async function runAutoPosterFillCheck(): Promise<boolean> {
+  if (!isLibraryEnabled()) return false;
+  if (!isAutoPosterFillEnabled()) return false;
+  const holder = getHolder();
+  if (holder.state.running) return false;
+  const cooldown = failedCooldownMs();
+  const now = Date.now();
+  const skip = new Set<string>();
+  for (const [k, ts] of holder.failedAt) {
+    if (now - ts < cooldown) skip.add(k);
+    else holder.failedAt.delete(k);
+  }
+  startLibraryPosterFill({ force: false, trigger: 'auto', skipPaths: skip });
+  return holder.state.running;
+}
+
+/** 开关重新打开 / 设置变化时：安排一次近期的启动补检（延迟 1s） */
+export function scheduleAutoPosterFillQuickCheck(delayMs = 1000): void {
+  if (!isLibraryEnabled() || !isAutoPosterFillEnabled()) return;
+  const g = globalThis as unknown as Record<string, unknown>;
+  const old = g[AUTO_CATCHUP_KEY] as ReturnType<typeof setTimeout> | undefined;
+  if (old) clearTimeout(old);
+  const t = setTimeout(() => {
+    delete g[AUTO_CATCHUP_KEY];
+    void runAutoPosterFillCheck().catch((err) => {
+      console.warn('[LibreTV] 自动补海报巡检异常：', err instanceof Error ? err.message : err);
+    });
+  }, Math.max(0, delayMs));
+  (t as unknown as { unref?: () => void }).unref?.();
+  g[AUTO_CATCHUP_KEY] = t;
+}
+
+/**
+ * 启动自动补海报巡检（幂等：globalThis 单例定时器 + 启动补检；unref 不拖住进程退出）。
+ * 由 ensureLibraryLoaded 调用；进程内只创建一次。
+ */
+export function ensureAutoPosterFillScheduler(): void {
+  if (!isLibraryEnabled()) return;
+  const g = globalThis as unknown as Record<string, unknown>;
+  const holder = getHolder();
+  if (!g[AUTO_TIMER_KEY]) {
+    const interval = autoIntervalMs();
+    const timer = setInterval(() => {
+      holder.nextCheckAt = Date.now() + interval;
+      void runAutoPosterFillCheck().catch((err) => {
+        console.warn('[LibreTV] 自动补海报巡检异常：', err instanceof Error ? err.message : err);
+      });
+    }, interval);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    g[AUTO_TIMER_KEY] = timer;
+    holder.timer = timer;
+    holder.nextCheckAt = Date.now() + interval;
+  }
+  if (!g[AUTO_CATCHUP_KEY]) {
+    const delay = autoStartupDelayMs();
+    const catchUp = setTimeout(() => {
+      delete g[AUTO_CATCHUP_KEY];
+      void runAutoPosterFillCheck().catch((err) => {
+        console.warn('[LibreTV] 自动补海报启动补检异常：', err instanceof Error ? err.message : err);
+      });
+    }, delay);
+    (catchUp as unknown as { unref?: () => void }).unref?.();
+    g[AUTO_CATCHUP_KEY] = catchUp;
+    holder.catchUp = catchUp;
+  }
+}
+
+/** 测试用：清掉自动巡检定时器（避免影响其它用例） */
+export function stopAutoPosterFillScheduler(): void {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const timer = g[AUTO_TIMER_KEY] as ReturnType<typeof setInterval> | undefined;
+  if (timer) clearInterval(timer);
+  delete g[AUTO_TIMER_KEY];
+  const catchUp = g[AUTO_CATCHUP_KEY] as ReturnType<typeof setTimeout> | undefined;
+  if (catchUp) clearTimeout(catchUp);
+  delete g[AUTO_CATCHUP_KEY];
+  const holder = g[GLOBAL_KEY] as PosterFillHolder | undefined;
+  if (holder) {
+    holder.timer = null;
+    holder.catchUp = null;
+    holder.nextCheckAt = null;
+  }
 }
 
 /**
@@ -156,11 +314,25 @@ export function planPosterTargets(items: LibraryBrowseItem[], force = false): Li
     const dir = p.slice(0, p.lastIndexOf('/'));
     dirMovieCount.set(dir, (dirMovieCount.get(dir) || 0) + 1);
   }
+  // 同一目标（同一目录 + 同一 stem）只补一次：同名重复条目（同一部多版本/多路径）不重复下载
+  const seen = new Set<string>();
+  const pushTarget = (t: LibraryPosterFillItem): void => {
+    const key = `${t.dir}|${t.stem || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push(t);
+  };
   for (const it of items) {
     // 已有本地封面（/api/library/poster?...）→ 跳过；外链封面不算本地封面（不落盘）
     const hasLocalPosterUrl = (it.posterUrl || '').startsWith('/api/library/poster?');
     if (hasLocalPosterUrl && !force) continue;
-    const query: PosterQuery = { title: it.title, year: it.year, kind: it.kind };
+    // 检索片名候选：片名清洗后的备选（「老友记.Friends」→「老友记」），主片名搜不到时再试
+    const query: PosterQuery = {
+      title: it.title,
+      year: it.year,
+      kind: it.kind,
+      candidates: posterQueryVariants(it.title),
+    };
     if (it.kind === 'movie') {
       const ep = it.episodes[0];
       if (!ep) continue;
@@ -173,24 +345,30 @@ export function planPosterTargets(items: LibraryBrowseItem[], force = false): Li
       // 目录里还有子目录（如合集目录下的分类子目录）时同样视为共享目录，写视频同名封面
       const stem = fileName.replace(/\.[a-z0-9]+$/i, '');
       if (isRootFile || multi) {
-        targets.push({ dir: isRootFile ? 'movies' : dir, stem, query });
+        pushTarget({ dir: isRootFile ? 'movies' : dir, stem, query });
       } else {
-        targets.push({ dir, query });
+        pushTarget({ dir, query });
       }
     } else {
-      // 剧集/综艺：剧名目录 = outputPath 的前两段（tv/<剧名>）
+      // 剧集/综艺：海报放「剧根目录」（普通剧 tv/<剧名>，合集目录下的子剧 tv/<合集>/<剧名>）
       const ep = it.episodes[0];
       if (!ep) continue;
       const segs = ep.outputPath.split('/');
       if (segs.length < 3) continue;
-      const dir = `${segs[0]}/${segs[1]}`;
-      targets.push({ dir, query });
+      const showRoot = resolveLibraryShowRoot(ep.outputPath);
+      const dir = showRoot?.rootRel || `${segs[0]}/${segs[1]}`;
+      pushTarget({ dir, query });
     }
   }
   return targets;
 }
 
-async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<void> {
+/** 补海报目标在失败冷却表里的键（自动巡检用） */
+function targetKey(t: LibraryPosterFillItem): string {
+  return `${t.dir}|${t.stem || ''}`;
+}
+
+async function runPosterFill(holder: PosterFillHolder, force: boolean, skipPaths?: Set<string>): Promise<void> {
   const state = holder.state;
   const cfg = getLibraryConfig();
   const signal = holder.controller?.signal;
@@ -213,9 +391,11 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
       readNfo: readNfoFile,
       now: Date.now(),
     });
-    const targets = planPosterTargets(browse.items, force);
+    const planned = planPosterTargets(browse.items, force);
+    // 自动巡检：跳过冷却期内已失败过的目标（等冷却结束再试，避免反复打上游）
+    const targets = skipPaths && skipPaths.size > 0 ? planned.filter((t) => !skipPaths.has(targetKey(t))) : planned;
     state.total = targets.length;
-    console.info(`[LibreTV] 开始按片名补海报：共 ${targets.length} 个缺封面条目`);
+    console.info(`[LibreTV] 开始按片名补海报：共 ${targets.length} 个缺封面条目${state.trigger === 'auto' ? '（自动巡检）' : ''}`);
 
     const sources: SourceConfig[] = resolvePosterSources();
     // 源健康度：连续失败达到阈值的源进入冷却，冷却结束自动恢复重试；成功一次清零计数
@@ -253,6 +433,7 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
         const { coverUrl, failedSourceKeys } = await searchPosterCover(target.query, sources, {
           signal,
           skipSourceKeys: cooldownExcluding(Date.now()),
+          fallbackTitles: target.query.candidates,
         });
         for (const key of failedSourceKeys) {
           const n = (sourceFailures.get(key) || 0) + 1;
@@ -276,6 +457,7 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
           state.failed += 1;
           state.done += 1;
           state.errors.push({ path: resolvedDir, message: '未找到匹配的封面' });
+          holder.failedAt.set(targetKey(target), Date.now());
           console.warn(`[LibreTV] 补海报未找到封面：${resolvedDir}`);
           continue;
         }
@@ -288,11 +470,14 @@ async function runPosterFill(holder: PosterFillHolder, force: boolean): Promise<
           state.failed += 1;
           state.done += 1;
           state.errors.push({ path: resolvedDir, message: reason });
+          holder.failedAt.set(targetKey(target), Date.now());
           console.warn(`[LibreTV] 补海报失败：${resolvedDir}：${reason}（${coverUrl}）`);
           continue;
         }
         state.fixed += 1;
         state.done += 1;
+        // 补成功：清掉该目标的失败冷却记录（状态展示与下次巡检都不再算它）
+        holder.failedAt.delete(targetKey(target));
         console.info(`[LibreTV] 补海报成功：${resolvedDir}（${coverUrl}）`);
       } catch (err) {
         if (signal?.aborted) break;

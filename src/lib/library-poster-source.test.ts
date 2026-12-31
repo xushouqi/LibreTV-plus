@@ -229,6 +229,66 @@ describe('searchPosterCover', () => {
     const res = await searchPosterCover({ title: '   ' }, [source('s1')]);
     expect(res).toEqual({ coverUrl: null, failedSourceKeys: [] });
   });
+
+  it('主片名搜不到时按备选片名继续检索，并返回实际命中的 matchedTitle', async () => {
+    const calls: string[] = [];
+    upstream.handler = async (url) => {
+      calls.push(url);
+      const wd = decodeURIComponent(new URL(url).searchParams.get('wd') || '');
+      if (wd === '老友记.Friends') return cmsResponse([]);
+      if (wd === '老友记') {
+        return cmsResponse([{ vod_id: '1', vod_name: '老友记', vod_pic: 'https://img/friends.jpg' }]);
+      }
+      return cmsResponse([]);
+    };
+    const res = await searchPosterCover(
+      { title: '老友记.Friends', kind: 'tv' },
+      [source('s1')],
+      { fallbackTitles: ['老友记.Friends', '老友记'] }
+    );
+    expect(res.coverUrl).toBe('https://img/friends.jpg');
+    expect(res.matchedTitle).toBe('老友记');
+    expect(calls.some((c) => c.includes(encodeURIComponent('老友记.Friends')))).toBe(true);
+    expect(calls.some((c) => c.includes(encodeURIComponent('老友记')))).toBe(true);
+  });
+
+  it('点播源全部搜不到时，豆瓣兜底同样按备选片名顺序尝试', async () => {
+    const calls: string[] = [];
+    upstream.handler = async (url) => {
+      calls.push(url);
+      if (url.includes('s1.test')) return cmsResponse([]);
+      const q = decodeURIComponent(new URL(url).searchParams.get('q') || '');
+      if (q === '老友记') {
+        return Response.json([{ title: '老友记', img: 'https://img/douban-friends.jpg', type: 'tv' }]);
+      }
+      return Response.json([]);
+    };
+    const res = await searchPosterCover(
+      { title: '老友记.Friends', kind: 'tv' },
+      [source('s1')],
+      { fallbackTitles: ['老友记.Friends', '老友记'] }
+    );
+    expect(res.coverUrl).toBe('https://img/douban-friends.jpg');
+    expect(res.matchedTitle).toBe('老友记');
+    const doubanQ = calls
+      .filter((c) => c.includes('subject_suggest'))
+      .map((c) => decodeURIComponent(new URL(c).searchParams.get('q') || ''));
+    expect(doubanQ).toEqual(['老友记.Friends', '老友记']);
+  });
+});
+
+describe('posterQueryVariants', () => {
+  it('中文.英文 目录名取中文段；前导年份与合集/季数尾巴被清掉', async () => {
+    const { posterQueryVariants } = await import('./library-poster-source');
+    expect(posterQueryVariants('老友记.Friends')).toContain('老友记');
+    expect(posterQueryVariants('小谢尔顿 S1-S7 七季合集')).toContain('小谢尔顿');
+    expect(posterQueryVariants('基地第三季')).toContain('基地');
+    const eva = posterQueryVariants('1995.EVA 新世纪福音战士.全26集+电影');
+    expect(eva).toContain('新世纪福音战士');
+    // 原本的片名始终排在第一（优先按原名检索）
+    expect(posterQueryVariants('老友记.Friends')[0]).toBe('老友记.Friends');
+    expect(posterQueryVariants('   ')).toEqual([]);
+  });
 });
 
 describe('downloadPosterImage', () => {

@@ -44,6 +44,10 @@ beforeEach(async () => {
   await write('movies/某个MKV/某个MKV.mkv', 'FAKEMKV');
   await write('movies/盗梦空间 (2010)/盗梦空间 (2010).mp4', 'FAKEM3');
   await write('movies/盗梦空间 (2010)/movie.nfo', '<movie><title>盗梦空间</title><year>2010</year><plot>梦境</plot></movie>');
+  // 从 tv 挪进 movies 的剧集结构目录（八仙）：顶层目录 poster.jpg 就是它的封面
+  await write('movies/八仙！ (2026)/Season 01/八仙！ (2026) - S01E01.mp4', 'FAKEM4');
+  await write('movies/八仙！ (2026)/poster.jpg', 'JPEG');
+  await write('movies/八仙！ (2026)/tvshow.nfo', '<tvshow><title>八仙！</title><year>2026</year></tvshow>');
   // 根目录外的 nfo 探针：确认不会读到越界文件
   await fsp.writeFile(outside, '<movie><title>越界</title></movie>', 'utf8');
   process.env.LIBRARY_ROOT = root;
@@ -120,6 +124,7 @@ describe('GET /api/library/browse', () => {
         id: string;
         kind: string;
         title: string;
+        year?: string;
         posterUrl?: string;
         desc?: string;
         actors: string[];
@@ -157,6 +162,14 @@ describe('GET /api/library/browse', () => {
 
     // 顶层散文件（2 段路径）也要出现
     expect(data.items.some((i) => i.title === '独居女孩')).toBe(true);
+    // 从 tv 挪进 movies 的剧集结构：片名/年份解析正确，封面用顶层目录 poster.jpg
+    const baxian = data.items.find(
+      (i) => i.episodes[0].outputPath === 'movies/八仙！ (2026)/Season 01/八仙！ (2026) - S01E01.mp4'
+    )!;
+    expect(baxian).toBeTruthy();
+    expect(baxian.title).toBe('八仙！');
+    expect(baxian.year).toBe('2026');
+    expect(decodeURIComponent(baxian.posterUrl || '')).toContain('movies/八仙！ (2026)/poster.jpg');
     // mkv 不收录
     expect(data.items.some((i) => i.episodes.some((e) => /\.mkv$/i.test(e.outputPath)))).toBe(false);
   });

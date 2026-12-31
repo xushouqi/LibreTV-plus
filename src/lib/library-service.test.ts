@@ -71,6 +71,8 @@ beforeEach(async () => {
   const sub = await import('./library-subscriptions');
   sub.stopSubscriptionScheduler();
   sub.resetSubscriptionState();
+  const pf = await import('./library-poster-fill');
+  pf.stopAutoPosterFillScheduler();
 });
 
 afterEach(async () => {
@@ -83,6 +85,9 @@ afterEach(async () => {
   const sub = await import('./library-subscriptions');
   sub.stopSubscriptionScheduler();
   sub.resetSubscriptionState();
+  const pf = await import('./library-poster-fill');
+  pf.stopAutoPosterFillScheduler();
+  delete process.env.LIBRARY_AUTO_POSTER;
   await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
   await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   delete process.env.LIBRARY_ROOT;
@@ -167,7 +172,7 @@ describe('入库任务生命周期', () => {
     expect(epNfo).toContain('<season>1</season>');
   });
 
-  it('综艺任务：variety 目录 + NFO 带综艺 genre', async () => {
+  it('综艺任务：落盘到 tv 目录（与剧集同目录）+ NFO 带综艺 genre', async () => {
     const task = await service.createLibraryTask({
       kind: 'variety',
       title: '欢乐喜剧人',
@@ -180,9 +185,9 @@ describe('入库任务生命周期', () => {
     });
     await waitFor(async () => (await service.getLibraryTask(task.id))?.status === 'completed');
     const done = (await service.getLibraryTask(task.id))!;
-    expect(done.outputPath).toBe('variety/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.mp4');
+    expect(done.outputPath).toBe('tv/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.mp4');
     const epNfo = await fsp.readFile(
-      path.join(root, 'variety/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.nfo'),
+      path.join(root, 'tv/欢乐喜剧人 (2024)/Season 02/欢乐喜剧人 (2024) - S02E18.nfo'),
       'utf8'
     );
     expect(epNfo).toContain('<title>总决赛</title>');
@@ -648,6 +653,25 @@ describe('运行时并发设置（任务界面「同时下载」）', () => {
   it('非法参数被拒绝', async () => {
     await expect(service.updateLibrarySettings({ concurrency: 'abc' })).rejects.toThrow(/concurrency/);
     await expect(service.updateLibrarySettings(null)).rejects.toThrow(/JSON/);
+  });
+
+  it('自动补全封面开关：默认开启；关闭写盘并保留并发设置；非法类型被拒绝', async () => {
+    expect((await service.getLibraryStatus()).autoPosterFill).toBe(true);
+    await service.updateLibrarySettings({ concurrency: 4 });
+    const off = await service.updateLibrarySettings({ autoPosterFill: false });
+    expect(off.autoPosterFill).toBe(false);
+    expect(off.concurrency).toBe(4);
+    expect((await service.getLibraryStatus()).autoPosterFill).toBe(false);
+    const onDisk = JSON.parse(await fsp.readFile(path.join(dataDir, 'library-settings.json'), 'utf8'));
+    expect(onDisk).toEqual({ concurrency: 4, autoPosterFill: false });
+    // 模拟重启后仍从文件恢复（清掉进程内状态与设置镜像，让 ensureLibraryLoaded 重新读盘）
+    const g = globalThis as unknown as Record<string, unknown>;
+    delete g['__libretv_library_state__'];
+    delete g['__libretv_library_settings__'];
+    expect((await service.getLibraryStatus()).autoPosterFill).toBe(false);
+
+    await expect(service.updateLibrarySettings({ autoPosterFill: 'yes' })).rejects.toThrow(/autoPosterFill/);
+    await expect(service.updateLibrarySettings({})).rejects.toThrow(/缺少可修改的设置项/);
   });
 });
 

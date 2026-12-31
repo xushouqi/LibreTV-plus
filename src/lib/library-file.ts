@@ -43,7 +43,7 @@ export function parseByteRange(header: string | null | undefined, size: number):
   return { kind: 'range', start, end };
 }
 
-/** 媒体库三个媒体目录（与 Jellyfin 三个媒体库一致） */
+/** 允许读取的媒体目录：movies / tv（20261231 起新入库不再写 variety，仅兼容历史目录） */
 const LIBRARY_MEDIA_ROOTS = new Set(['movies', 'tv', 'variety']);
 
 /** 统一整理请求里的相对路径（trim、解码、反斜杠转正斜杠、去前导斜杠）；非法返回 null */
@@ -88,6 +88,83 @@ export function isLibraryMediaPath(relPath: string): boolean {
   if (!isValidSegments(segments)) return false;
   const last = segments[segments.length - 1];
   return /\.mp4$/i.test(last);
+}
+
+/* ============================================================================
+ * 剧集/综艺「合集目录」支持（20261231）：
+ *   人工整理的 tv/漫威宇宙系列剧集合集/ 下每个子目录各是一部不同的剧，
+ *   需要在给剧名之前把「顶层合集目录」识别出来，并按子目录拆成独立的剧；
+ *   但分季目录（Season 01 / S01 / 第1季 / 洛基 S01）与版本目录（8集版 / 普通翻译版 等）
+ *   仍属于同一部剧（如 老友记.Friends/老友记第1季、安娜/8集版），不能拆。
+ * ========================================================================== */
+
+/** 合集目录名特征（命中则其下非分季子目录各算一部独立的剧） */
+const COLLECTION_SHOW_DIR_RE =
+  /(合集|系列合集|剧集系列|全集|套装|collection|anthology|saga)/i;
+
+/** 分季目录名特征：Season 01 / S01 / S1-S7 / 第1季 / 老友记第1季 / 假如 S01 */
+const SEASON_DIR_RE =
+  /^(?:Season\s*\d{1,3}|S\d{1,2}(?:\s*[-~]\s*S?\d{1,2})?|第\s*[0-9一二三四五六七八九十]+\s*季|.+?\s*第\s*[0-9一二三四五六七八九十]+\s*季|.+?\s+S\d{1,2})$/i;
+
+/** 版本/分段目录名特征：8集版 / 普通翻译版 / 特别翻译版 / 1080P 版 / 4K / 导演剪辑版 等 */
+const EDITION_DIR_RE =
+  /^(?:\d{1,3}\s*集版|\d{1,3}[Pp]|(?:4K|8K|UHD|1080P|720P|2160P)\s*版?|(?:普通|特别|官方|导演剪辑|未删减|高清|蓝光|国语|粤语|双语)(?:翻译)?版|全集版)$/i;
+
+/** 顶层剧目录名是否带合集特征（如「漫威宇宙系列剧集合集」） */
+export function isCollectionShowDirName(name: string): boolean {
+  return COLLECTION_SHOW_DIR_RE.test(name || '');
+}
+
+/** 子目录名是否像「分季 / 版本」目录（合集目录下这类子目录不拆成独立剧） */
+export function isSeasonOrEditionDirName(name: string): boolean {
+  const n = (name || '').trim();
+  if (!n) return false;
+  return SEASON_DIR_RE.test(n) || EDITION_DIR_RE.test(n);
+}
+
+export interface LibraryShowRoot {
+  /** 剧根目录相对 LIBRARY_ROOT 的路径：普通剧 `tv/<剧名>`，合集下 `tv/<合集>/<剧名>` */
+  rootRel: string;
+  /** 剧根目录的路径段数（2 或 3） */
+  rootSegments: number;
+  /** 剧目录名（末级，如「假如」；用于展示与取消订阅匹配） */
+  showName: string;
+  /** 是否位于合集目录下 */
+  inCollection: boolean;
+}
+
+/**
+ * 由媒体库内任意文件的相对路径（或剧目录路径）推断所属「剧根目录」。
+ * 规则与 library-index 扫描一致：
+ *   - `tv/<剧名>/...` → root = `tv/<剧名>`（2 段）；
+ *   - `tv/<合集>/<剧名>/...`，合集中间层带合集特征、且下级不是分季/版本目录 → root = `tv/<合集>/<剧名>`（3 段）；
+ *   - `tv/<合集 S1-S7 合集>/S01/...` 这类分季子目录仍归 2 段剧根。
+ * 非 tv/variety 或段数不足返回 null。
+ */
+export function resolveLibraryShowRoot(relPath: string): LibraryShowRoot | null {
+  const normalized = normalizeLibraryRelPath(relPath);
+  if (!normalized) return null;
+  const segments = normalized.split('/');
+  if (segments.length < 3) return null;
+  if (segments[0] !== 'tv' && segments[0] !== 'variety') return null;
+  if (
+    segments.length >= 4 &&
+    isCollectionShowDirName(segments[1]) &&
+    !isSeasonOrEditionDirName(segments[2])
+  ) {
+    return {
+      rootRel: `${segments[0]}/${segments[1]}/${segments[2]}`,
+      rootSegments: 3,
+      showName: segments[2],
+      inCollection: true,
+    };
+  }
+  return {
+    rootRel: `${segments[0]}/${segments[1]}`,
+    rootSegments: 2,
+    showName: segments[1],
+    inCollection: false,
+  };
 }
 
 /** 媒体库封面文件名（按优先级） */
@@ -152,6 +229,9 @@ export function libraryPosterContentType(relPath: string): string | null {
 /**
  * 封面路径白名单：只允许读取 LIBRARY_ROOT 下 movies/tv/variety 目录里的封面文件
  * （poster/folder + jpg/jpeg/png/webp，位于剧名/影片目录或子目录，至少 3 段）。
+ * 另允许 movies 根目录下的 2 段「视频同名封面」（movies/片名-poster.jpg），
+ * 供直接放在 movies 根目录的散文件使用；movies 根目录自己的 poster.jpg 不放行
+ * （避免一张根目录封面被套到所有散文件上，每部散文件应有各自的同名封面）。
  */
 export function isLibraryPosterPath(relPath: string): boolean {
   if (!relPath) return false;
@@ -160,10 +240,9 @@ export function isLibraryPosterPath(relPath: string): boolean {
   const segments = relPath.split('/');
   const last = segments[segments.length - 1];
   // 允许 movies 根目录下的「视频同名封面」（movies/片名-poster.jpg，2 段）：
-  // 直接放在 movies 根目录的电影也应有自己的封面；目录级 poster.jpg 仍要求至少 3 段，
-  // 避免一张图覆盖整个电影库。
-  const rootStemPoster = segments.length === 2 && segments[0] === 'movies' && isStemPosterFileName(last);
-  if (!rootStemPoster && segments.length < 3) return false;
+  // 直接放在 movies 根目录的电影也应有自己的封面。
+  const rootPoster = segments.length === 2 && segments[0] === 'movies' && isStemPosterFileName(last);
+  if (!rootPoster && segments.length < 3) return false;
   if (!LIBRARY_MEDIA_ROOTS.has(segments[0])) return false;
   if (!isValidSegments(segments)) return false;
   return isLibraryPosterFileName(last) || isStemPosterFileName(last);

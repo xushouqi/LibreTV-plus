@@ -7,8 +7,8 @@ import type { LibraryConfig, LibrarySettings } from './library-types';
  * 服务端入库配置：全部由环境变量驱动（TrueNAS 自定义应用里直接写在 compose 的 environment 中）。
  * 每次调用时读取 process.env，便于构建期与运行期分离（Next 构建时不会固化运行配置）。
  *
- * 运行时设置（并发数）另外持久化在 `<LIBRARY_DATA_DIR>/library-settings.json`，
- * 任务界面改并发时写这里，并覆盖 LIBRARY_CONCURRENCY 环境变量——不用重建容器。
+ * 运行时设置（并发数、自动补海报开关）另外持久化在 `<LIBRARY_DATA_DIR>/library-settings.json`，
+ * 任务界面改并发/开关时写这里，并覆盖 LIBRARY_CONCURRENCY / LIBRARY_AUTO_POSTER 环境变量——不用重建容器。
  */
 function parseIntEnv(name: string, fallback: number, min = 0): number {
   const raw = process.env[name];
@@ -30,6 +30,8 @@ export function clampConcurrency(n: number): number {
 interface SettingsCache {
   dataDir: string;
   concurrency: number | undefined;
+  /** 自动补海报开关（缺省开启；关闭后调度器只做检测不下载） */
+  autoPosterFill: boolean | undefined;
   loaded: boolean;
   loading: Promise<void> | null;
 }
@@ -39,13 +41,33 @@ const SETTINGS_KEY = '__libretv_library_settings__';
 function getSettingsCache(): SettingsCache {
   const g = globalThis as unknown as Record<string, SettingsCache | undefined>;
   if (!g[SETTINGS_KEY]) {
-    g[SETTINGS_KEY] = { dataDir: '', concurrency: undefined, loaded: false, loading: null };
+    g[SETTINGS_KEY] = { dataDir: '', concurrency: undefined, autoPosterFill: undefined, loaded: false, loading: null };
   }
   return g[SETTINGS_KEY]!;
 }
 
 export function librarySettingsFile(dataDir: string): string {
   return path.join(dataDir, 'library-settings.json');
+}
+
+/** 读取当前落盘的运行时设置（写回时保留已有字段，避免改一项把另一项冲掉） */
+async function readSettingsFile(dir: string): Promise<LibrarySettings> {
+  try {
+    const raw = await fsp.readFile(librarySettingsFile(dir), 'utf8');
+    const data = JSON.parse(raw) as LibrarySettings;
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 原子写入运行时设置（tmp + rename） */
+async function writeSettingsFile(dir: string, data: LibrarySettings): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+  const file = librarySettingsFile(dir);
+  const tmp = `${file}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  await fsp.rename(tmp, file);
 }
 
 /** 从磁盘载入运行时设置（幂等；dataDir 变化时重新载入） */
@@ -57,6 +79,7 @@ export async function loadLibrarySettings(dataDir?: string): Promise<void> {
   cache.dataDir = dir;
   cache.loading = (async () => {
     let concurrency: number | undefined;
+    let autoPosterFill: boolean | undefined;
     try {
       const raw = await fsp.readFile(librarySettingsFile(dir), 'utf8');
       const data = JSON.parse(raw) as LibrarySettings;
@@ -64,10 +87,12 @@ export async function loadLibrarySettings(dataDir?: string): Promise<void> {
       if (Number.isFinite(n) && n >= MIN_LIBRARY_CONCURRENCY) {
         concurrency = clampConcurrency(n);
       }
+      if (typeof data?.autoPosterFill === 'boolean') autoPosterFill = data.autoPosterFill;
     } catch {
       // 文件不存在或损坏：沿用环境变量，不阻断入库
     }
     cache.concurrency = concurrency;
+    cache.autoPosterFill = autoPosterFill;
     cache.loaded = true;
     cache.loading = null;
   })();
@@ -81,18 +106,41 @@ export function getRuntimeConcurrency(): number {
   return clampConcurrency(parseIntEnv('LIBRARY_CONCURRENCY', 1, 1));
 }
 
-/** 修改并发数：夹到 1-10、原子写盘、同步更新内存镜像；返回写入后的值 */
+/** 修改并发数：夹到 1-10、原子写盘、同步更新内存镜像；返回写入后的值
+ * （写回时先读现有设置文件再合并，避免把 autoPosterFill 等其它字段冲掉） */
 export async function setRuntimeConcurrency(value: number): Promise<number> {
   const dir = (process.env.LIBRARY_DATA_DIR || '/data').trim().replace(/\/+$/, '');
   const cache = getSettingsCache();
   const next = clampConcurrency(Number(value));
-  await fsp.mkdir(dir, { recursive: true });
-  const file = librarySettingsFile(dir);
-  const tmp = `${file}.tmp`;
-  await fsp.writeFile(tmp, JSON.stringify({ concurrency: next }, null, 2), 'utf8');
-  await fsp.rename(tmp, file);
+  const current = await readSettingsFile(dir);
+  await writeSettingsFile(dir, { ...current, concurrency: next });
   cache.dataDir = dir;
   cache.concurrency = next;
+  cache.loaded = true;
+  return next;
+}
+
+/**
+ * 自动补海报是否开启（LIBRARY_AUTO_POSTER=0 强制关闭；运行时设置优先于环境变量；默认开启）。
+ * 关闭时后台调度器只做检测不写文件，手动「补海报」按钮仍可用。
+ */
+export function isAutoPosterFillEnabled(): boolean {
+  const raw = (process.env.LIBRARY_AUTO_POSTER || '').trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+  const cache = getSettingsCache();
+  if (cache.loaded && cache.autoPosterFill !== undefined) return cache.autoPosterFill;
+  return true;
+}
+
+/** 修改自动补海报开关（写盘保留其它设置字段、同步内存镜像）；返回写入后的值 */
+export async function setAutoPosterFill(enabled: boolean): Promise<boolean> {
+  const dir = (process.env.LIBRARY_DATA_DIR || '/data').trim().replace(/\/+$/, '');
+  const cache = getSettingsCache();
+  const next = Boolean(enabled);
+  const current = await readSettingsFile(dir);
+  await writeSettingsFile(dir, { ...current, autoPosterFill: next });
+  cache.dataDir = dir;
+  cache.autoPosterFill = next;
   cache.loaded = true;
   return next;
 }

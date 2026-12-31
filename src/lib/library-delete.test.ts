@@ -208,6 +208,50 @@ describe('媒体库删除 · 剧集/综艺', () => {
     expect(idx.map((e) => e.outputPath)).toEqual([ep2]);
   });
 
+  it('合集目录下的子剧整部删除：只删该子剧目录，合集里的其它剧保留', async () => {
+    const base = path.join(root, 'tv', '漫威宇宙系列剧集合集');
+    await fsp.mkdir(path.join(base, '鹰眼'), { recursive: true });
+    await fsp.mkdir(path.join(base, '假如'), { recursive: true });
+    await fsp.writeFile(path.join(base, '鹰眼', 'S01E01.mp4'), 'hawk1');
+    await fsp.writeFile(path.join(base, '鹰眼', 'S01E02.mp4'), 'hawk2');
+    await fsp.writeFile(path.join(base, '假如', 'What If S02E01.mp4'), 'whatif1');
+    await fsp.writeFile(path.join(base, 'poster.jpg'), 'poster');
+
+    const r = await libraryDelete.deleteLibraryMedia({
+      scope: 'item',
+      outputPath: 'tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mp4',
+    });
+    expect(r.success).toBe(true);
+    expect(r.itemRemoved).toBe(true);
+    expect(r.deletedVideoPaths.sort()).toEqual([
+      'tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mp4',
+      'tv/漫威宇宙系列剧集合集/鹰眼/S01E02.mp4',
+    ]);
+    // 鹰眼目录被删掉，合集目录、其它子剧与合集封面保留
+    expect(await fsp.access(path.join(base, '鹰眼')).then(() => true).catch(() => false)).toBe(false);
+    expect(await fsp.readFile(path.join(base, '假如', 'What If S02E01.mp4'), 'utf8')).toBe('whatif1');
+    expect(await fsp.readFile(path.join(base, 'poster.jpg'), 'utf8')).toBe('poster');
+  });
+
+  it('合集目录下的子剧单集删除：只删该集，兄弟集与其它剧保留', async () => {
+    const base = path.join(root, 'tv', '漫威宇宙系列剧集合集');
+    await fsp.mkdir(path.join(base, '鹰眼'), { recursive: true });
+    await fsp.mkdir(path.join(base, '假如'), { recursive: true });
+    await fsp.writeFile(path.join(base, '鹰眼', 'S01E01.mp4'), 'hawk1');
+    await fsp.writeFile(path.join(base, '鹰眼', 'S01E02.mp4'), 'hawk2');
+    await fsp.writeFile(path.join(base, '假如', 'What If S02E01.mp4'), 'whatif1');
+
+    const r = await libraryDelete.deleteLibraryMedia({
+      scope: 'episode',
+      outputPath: 'tv/漫威宇宙系列剧集合集/鹰眼/S01E01.mp4',
+    });
+    expect(r.success).toBe(true);
+    expect(r.itemRemoved).toBe(false);
+    expect(await fsp.access(path.join(base, '鹰眼', 'S01E01.mp4')).then(() => true).catch(() => false)).toBe(false);
+    expect(await fsp.readFile(path.join(base, '鹰眼', 'S01E02.mp4'), 'utf8')).toBe('hawk2');
+    expect(await fsp.readFile(path.join(base, '假如', 'What If S02E01.mp4'), 'utf8')).toBe('whatif1');
+  });
+
   it('删除最后一集：整剧目录（含 tvshow.nfo）一并清理，条目消失', async () => {
     const name = '独集剧 (2026)';
     await service.createLibraryTask({

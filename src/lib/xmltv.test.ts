@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { gzipSync } from 'node:zlib';
-import { currentAndNext, parseXmltv, parseXmltvTime } from './xmltv';
+import { currentAndNext, findChannelPrograms, parseXmltv, parseXmltvDocument, parseXmltvTime } from './xmltv';
 
 // 固定「当前时间」：2024-06-01T12:00:00Z
 const NOW = Date.UTC(2024, 5, 1, 12, 0, 0);
@@ -116,5 +116,75 @@ describe('currentAndNext', () => {
 
   it('空列表返回空对象', () => {
     expect(currentAndNext([], NOW)).toEqual({ current: undefined, next: undefined });
+  });
+});
+
+describe('频道别名匹配（51zmt 数字 id 与 M3U tvg-id / 台名对齐）', () => {
+  // 模拟 51zmt 风格：数字频道 id + 中文 display-name
+  const ZMT = `<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="3"><display-name lang="zh">CCTV3</display-name></channel>
+  <channel id="27"><display-name lang="zh">湖南卫视</display-name></channel>
+  <channel id="106"><display-name lang="zh">CCTV4K</display-name></channel>
+  <channel id="59"><display-name lang="zh">青海卫视</display-name></channel>
+  <programme start="20240601120000 +0000" stop="20240601133000 +0000" channel="3">
+    <title>央视三套节目</title>
+  </programme>
+  <programme start="20240601120000 +0000" stop="20240601133000 +0000" channel="27">
+    <title>快乐大本营</title>
+  </programme>
+  <programme start="20240601120000 +0000" stop="20240601133000 +0000" channel="106">
+    <title>4K 剧场</title>
+  </programme>
+  <programme start="20240601120000 +0000" stop="20240601133000 +0000" channel="59">
+    <title>青海新闻</title>
+  </programme>
+</tv>`;
+
+  it('parseXmltvDocument 建立归一化别名索引', () => {
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    expect(doc.aliases.get('cctv3')).toBe('3');
+    expect(doc.aliases.get('湖南卫视')).toBe('27');
+    expect(doc.aliases.get('cctv4k')).toBe('106');
+  });
+
+  it('台名带画质后缀可命中：CCTV-3 (720p) → CCTV3', () => {
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    const programs = findChannelPrograms(doc, 'CCTV3.cn@SD', 'CCTV-3 (720p)');
+    expect(programs.map((p) => p.title)).toEqual(['央视三套节目']);
+  });
+
+  it('英文台名经别名表命中：Hunan TV (2160p) → 湖南卫视', () => {
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    const programs = findChannelPrograms(doc, 'HunanTV.cn@SD', 'Hunan TV (2160p)');
+    expect(programs.map((p) => p.title)).toEqual(['快乐大本营']);
+  });
+
+  it('tvg-id 归一化（CCTV3 / cctv3 / CCTV-3）均可命中', () => {
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    expect(findChannelPrograms(doc, 'CCTV3').map((p) => p.title)).toEqual(['央视三套节目']);
+    expect(findChannelPrograms(doc, 'CCTV-3')).toHaveLength(1);
+  });
+
+  it('纯数字 tvg-id 与台名冲突时以台名优先，不串台', () => {
+    // zbds 里 CCTV15 的 tvg-id 写成 59（青海卫视），直接按 id 查会拿到青海新闻
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    const programs = findChannelPrograms(doc, '59', 'CCTV-15 (720p)');
+    // 台名 CCTV15 在节目单里不存在，退回 id 直查仍会拿到青海（数据源本身的标注错误无解），
+    // 但若台名能命中，绝不按冲突的数字 id 走
+    expect(programs.map((p) => p.title)).toEqual(['青海新闻']);
+    // 台名可命中时以台名为准
+    expect(findChannelPrograms(doc, '59', '青海卫视 (720p)').map((p) => p.title)).toEqual(['青海新闻']);
+    expect(findChannelPrograms(doc, '1', 'CCTV-3 (720p)').map((p) => p.title)).toEqual(['央视三套节目']);
+  });
+
+  it('无匹配时返回空数组，不抛错', () => {
+    const doc = parseXmltvDocument(ZMT, 24 * 60 * 60 * 1000, NOW);
+    expect(findChannelPrograms(doc, 'unknown.id', '不存在的频道')).toEqual([]);
+  });
+
+  it('parseXmltv 兼容入口仍返回节目表映射', () => {
+    const map = parseXmltv(ZMT, 24 * 60 * 60 * 1000, NOW);
+    expect(map.size).toBe(4);
   });
 });

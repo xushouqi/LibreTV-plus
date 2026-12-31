@@ -490,9 +490,14 @@ export const api = {
     return request<LivePlaylistResponse>(`/api/live/playlist?${sp.toString()}`, { signal });
   },
 
-  /** 查询某频道的节目单（服务端缓存 6h） */
-  liveEpg: (epgUrl: string, tvgId: string, force = false, signal?: AbortSignal) => {
+  /**
+   * 查询某频道的节目单（服务端缓存 6h）。
+   * name 为台名（可选）：服务端在 tvg-id 无法命中时会按台名归一化匹配
+   * （如 51zmt 的数字 channel id 与 M3U 的 tvg-id 不一致）。
+   */
+  liveEpg: (epgUrl: string, tvgId: string, force = false, signal?: AbortSignal, name?: string) => {
     const sp = new URLSearchParams({ url: epgUrl, channel: tvgId });
+    if (name) sp.set('name', name);
     if (force) sp.set('force', '1');
     return request<LiveEpgResponse>(`/api/live/epg?${sp.toString()}`, { signal });
   },

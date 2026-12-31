@@ -220,7 +220,11 @@ export function LiveSourceManager() {
                         </div>
                         <div className="text-xs text-faint truncate">
                           {row.url}
-                          {row.epgUrl && ' · 已配置节目单'}
+                          {row.epgUrl && (
+                            <span className="text-success" title={`节目单（XMLTV）：${row.epgUrl}`}>
+                              {' · 已配置节目单'}
+                            </span>
+                          )}
                           {row.lastSync && ` · 同步于 ${formatRelativeTime(row.lastSync)}`}
                         </div>
                       </div>
@@ -354,11 +358,16 @@ function LiveSourceForm({
       <input
         className="input w-full"
         aria-label="EPG 节目单地址（可选）"
-        placeholder="EPG 节目单地址（可选，XMLTV xml/xml.gz）"
+        placeholder="EPG 节目单地址（可选，XMLTV xml/xml.gz，如 https://dl.51zmt.top/dl/e.xml.gz）"
         value={epg}
         maxLength={500}
         onChange={(e) => setEpg(e.target.value)}
       />
+      <p className="text-[11px] text-faint leading-relaxed">
+        填写后可在直播页看到「正在播出 / 接下来」节目单；国内频道常用免费源：
+        <code className="text-muted">https://dl.51zmt.top/dl/e.xml.gz</code>
+        （51zmt，按台名或 tvg-id 自动匹配）
+      </p>
       <div className="flex gap-2 justify-end">
         <button className="btn-ghost btn-sm" onClick={onCancel}>
           取消

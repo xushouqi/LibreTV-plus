@@ -19,7 +19,16 @@ function fmtTime(ms: number): string {
   return `${hh}:${mm}`;
 }
 
-export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: string }) {
+export function LiveEpgPanel({
+  epgUrl,
+  tvgId,
+  channelName,
+}: {
+  epgUrl?: string;
+  tvgId?: string;
+  /** 台名：无 tvg-id 或 tvg-id 与节目单不对齐时按台名归一化匹配 */
+  channelName?: string;
+}) {
   const [now, setNow] = useState(() => Date.now());
   const [expandedDesc, setExpandedDesc] = useState(false);
 
@@ -29,10 +38,11 @@ export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: strin
     return () => clearInterval(timer);
   }, []);
 
-  const enabled = Boolean(epgUrl && tvgId);
+  // 已有 EPG 来源 + 任一身份线索（tvg-id 或台名）即可查询
+  const enabled = Boolean(epgUrl && (tvgId || channelName));
   const epgQuery = useQuery({
-    queryKey: ['liveEpg', epgUrl, tvgId],
-    queryFn: ({ signal }) => api.liveEpg(epgUrl!, tvgId!, false, signal),
+    queryKey: ['liveEpg', epgUrl, tvgId, channelName],
+    queryFn: ({ signal }) => api.liveEpg(epgUrl!, tvgId || channelName || '', false, signal, channelName),
     enabled,
     staleTime: 10 * 60_000,
   });
@@ -41,7 +51,11 @@ export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: strin
     return (
       <EmptyState
         variant="plain"
-        title="该频道未配置节目单数据（需来源订阅提供 EPG 地址且频道带 tvg-id）"
+        title={
+          epgUrl
+            ? '该频道缺少台名与 tvg-id，无法匹配节目单'
+            : '该频道所属直播源未配置节目单（可在 设置 → 直播源 中为该源填写 XMLTV 地址）'
+        }
         className="!py-4"
       />
     );
@@ -62,6 +76,16 @@ export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: strin
   const data = epgQuery.data;
   const current = data?.current;
   const upcoming: EpgProgram[] = (data?.programs ?? []).filter((p) => p.start > now).slice(0, 5);
+
+  if (!current && upcoming.length === 0) {
+    return (
+      <EmptyState
+        variant="plain"
+        title="该频道暂无节目单数据（节目单未收录此频道，或 24 小时内无节目）"
+        className="!py-4"
+      />
+    );
+  }
 
   const progress = current ? Math.min(100, Math.max(0, ((now - current.start) / (current.stop - current.start)) * 100)) : 0;
 

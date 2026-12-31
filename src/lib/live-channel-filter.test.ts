@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bestLineProbe,
   isSlowSource,
   matchesAlive,
   matchesKeyword,
   normalizeForSearch,
+  pickPreferredLine,
   probeRank,
   sortChannels,
   type ProbeLike,
@@ -155,5 +157,57 @@ describe('sortChannels', () => {
       ['u1', 1],
     ]);
     expect(sortChannels(list, 'recent', { recentOrder }).map((c) => c.url)).toEqual(['u3', 'u1', 'u2']);
+  });
+});
+
+describe('多线路测活（bestLineProbe / pickPreferredLine）', () => {
+  const multi = {
+    url: 'm1',
+    lines: [{ url: 'm2' }, { url: 'm1' }, { url: 'm3' }],
+  };
+  const probeOf = (table: Record<string, ProbeLike | undefined>) => (url: string) => table[url];
+
+  it('bestLineProbe 取最优线路结果（含主线路之外）', () => {
+    const table: Record<string, ProbeLike | undefined> = {
+      m1: { ok: false },
+      m2: { ok: true, level: 'segment', kbps: 3000 },
+      m3: { ok: true, level: 'segment', kbps: 6000 },
+    };
+    expect(bestLineProbe(multi, probeOf(table))).toEqual(table.m3);
+  });
+
+  it('bestLineProbe 未测任何线路返回 undefined', () => {
+    expect(bestLineProbe(multi, () => undefined)).toBeUndefined();
+  });
+
+  it('pickPreferredLine 未测活时回退主线路', () => {
+    const r = pickPreferredLine(multi, () => undefined);
+    expect(r).toEqual({ url: 'm1', probe: undefined, switched: false });
+  });
+
+  it('pickPreferredLine 主线路不可用时自动切到可用线路', () => {
+    const table: Record<string, ProbeLike | undefined> = {
+      m1: { ok: false },
+      m2: { ok: true, level: 'segment', kbps: 3000 },
+      m3: { ok: true, level: 'head' },
+    };
+    const r = pickPreferredLine(multi, probeOf(table));
+    expect(r.url).toBe('m2');
+    expect(r.switched).toBe(true);
+    expect(r.probe).toEqual(table.m2);
+  });
+
+  it('pickPreferredLine 最佳即主线路时 switched=false', () => {
+    const table: Record<string, ProbeLike | undefined> = {
+      m1: { ok: true, level: 'segment', kbps: 5000 },
+      m2: { ok: false },
+    };
+    expect(pickPreferredLine(multi, probeOf(table))).toMatchObject({ url: 'm1', switched: false });
+  });
+
+  it('单线路频道与 lines 缺省时行为一致', () => {
+    const single = { url: 's1' };
+    expect(bestLineProbe(single, (u) => (u === 's1' ? { ok: true } : undefined))).toEqual({ ok: true });
+    expect(pickPreferredLine(single, () => undefined)).toEqual({ url: 's1', probe: undefined, switched: false });
   });
 });

@@ -152,13 +152,13 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
   const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
   // 与 fetchWithSafeRedirects 同一口径（#980）：连接层放行内网＝直播口径 + 部署开关
   const connectAllowPrivate = allowPrivate && allowLivePrivate();
-  // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = init.signal
-    ? AbortSignal.any([init.signal, timeoutSignal])
-    : timeoutSignal;
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    // 重试必须重置超时定时器：若在循环外共享同一个 AbortSignal.timeout，
+    // 第一次超时后该 signal 永久处于 aborted，后续重试会立刻失败，重试等于无效。
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
     try {
       if (!safeRedirects) {
         try {
@@ -178,6 +178,8 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
       return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });
     } catch (err) {
       lastError = err;
+      // 外部 signal 已中断（调用方取消）或最后一眼没有重试机会：直接抛出，不再空转
+      if (init.signal?.aborted) throw err instanceof Error ? err : new Error('上游请求失败');
     }
   }
   throw lastError instanceof Error ? lastError : new Error('上游请求失败');

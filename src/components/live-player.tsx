@@ -46,6 +46,8 @@ interface LivePlayerProps {
   /** 上游直播流地址（直连优先，失败自动走代理） */
   url: string;
   title: string;
+  /** 频道是否有其它线路可切换：播放失败时在错误层给出切换线路的提示 */
+  hasAltLines?: boolean;
   /** 上一台/下一台：传入时注册为播放器控制条按钮（全屏内也可操作） */
   onPrevChannel?: () => void;
   onNextChannel?: () => void;
@@ -53,7 +55,7 @@ interface LivePlayerProps {
   volumeBoost: boolean;
 }
 
-export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoost }: LivePlayerProps) {
+export function LivePlayer({ url, title, hasAltLines, onPrevChannel, onNextChannel, volumeBoost }: LivePlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -443,8 +445,18 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
         </div>
       )}
       {error && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
-          <p className="text-danger text-sm px-4 text-center">{error}</p>
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 px-4 text-center">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-danger">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" className="h-5 w-5">
+              <path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" />
+            </svg>
+          </span>
+          <p className="max-w-md text-sm leading-relaxed text-white/90">{error}</p>
+          <p className="max-w-md text-xs leading-relaxed text-white/50">
+            {hasAltLines
+              ? '该频道有多条线路，可在下方「线路切换」换一条试试，或直接切到其它频道'
+              : '直播源可能已失效，可尝试其它频道或稍后重试'}
+          </p>
           <button
             className="btn-ghost text-xs !bg-white/10 !text-white !border-white/20"
             onClick={() => {

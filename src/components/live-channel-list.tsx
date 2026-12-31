@@ -5,8 +5,10 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { cn } from '@/lib/utils';
 import { SmartImage } from './smart-image';
 import { Dropdown } from './dropdown';
+import { Icon } from './icon';
 import { useAppStore } from '@/lib/store';
 import {
+  bestLineProbe,
   isSlowSource,
   matchesAlive,
   matchesKeyword,
@@ -15,17 +17,24 @@ import {
   type AliveFilter,
   type LiveSortMode,
 } from '@/lib/live-channel-filter';
+import {
+  channelHasUrl,
+  channelUrls,
+  type LiveChannelItem,
+} from '@/lib/live-channel-merge';
 import { useLiveProbe, type ProbeResult } from './use-live-probe';
-import type { LiveChannel } from '@/lib/types';
 import { EmptyState } from './states';
+
+export type { LiveChannelItem };
 
 /**
  * 直播频道侧栏：全部/收藏/最近三个视图 + 分组折叠菜单 + 关键字搜索 + 排序。
  * - 全部视图下是纵向分组列表：点分组行展开其下频道（手风琴，同时只展开一个）；
  *   搜索时改为跨分组扁平结果，收藏/最近视图保持按收藏或最近顺序的扁平列表；
  * - 搜索对分隔符归一化（cctv1 命中 CCTV-1），并匹配分组名；输入防抖后过滤；
+ * - 多线路频道（跨源同名合并）显示「N 线路」徽标，测活结果取各线路最优一条；
  * - 可用性两档筛选（绿点=分片级验证 / 可播=含弱验证）；
- * - 支持批量测活：频道名前显示可达性状态点；
+ * - 支持批量测活：频道名前显示可达性状态点，分组行显示该组可播数量；
  * - 虚拟列表（@tanstack/react-virtual）：分组行与频道行同一行模型参与虚拟化，
  *   数千频道下 DOM 恒定，电视盒子 / 低端设备滑动不掉帧；行高动态测量；
  * - 键盘：容器聚焦后 ↑↓ 移动行光标、Enter 展开分组或播放频道；
@@ -44,13 +53,6 @@ function formatProbeProgress(p: { done: number; total: number; startedAt: number
   return `${base} · 预计剩余 ${Math.max(1, remainMin)} 分钟`;
 }
 
-export interface LiveChannelItem extends LiveChannel {
-  /** 来源订阅的 EPG 地址（用于节目单查询） */
-  epg?: string;
-  /** 所属直播源地址（M3U 订阅 URL），写入最近观看以便订阅删除时清理 */
-  sourceUrl?: string;
-}
-
 interface ChannelListProps {
   channels: LiveChannelItem[];
   groups: string[];
@@ -64,8 +66,13 @@ type View = 'all' | 'fav' | 'recent';
 
 /** 列表行模型：分组行（可展开）与频道行共用同一虚拟列表 */
 type ListRow =
-  | { kind: 'group'; key: string; group: string; label: string; count: number; expanded: boolean }
+  | { kind: 'group'; key: string; group: string; label: string; count: number; alive: number; expanded: boolean }
   | { kind: 'channel'; key: string; channel: LiveChannelItem };
+
+/** 频道是否有任一线路被收藏 */
+export function channelIsFavorite(channel: LiveChannelItem, favSet: Set<string>): boolean {
+  return channelUrls(channel).some((u) => favSet.has(u));
+}
 
 function useDebouncedValue<T>(value: T, delay: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -93,6 +100,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
   /** 键盘光标（rows 的下标，分组行与频道行共用），与"正在播放"高亮独立 */
   const [cursor, setCursor] = useState(-1);
   const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const {
     results: probeResults,
     progress: probeProgress,
@@ -115,33 +123,46 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
   const recentOrder = useMemo(() => new Map(liveRecent.map((r, i) => [r.url, i] as const)), [liveRecent]);
   const normalizedKeyword = useMemo(() => normalizeForSearch(debouncedKeyword.trim()), [debouncedKeyword]);
 
+  /** 频道测活结果：多线路频道取各线路中最优的一条 */
+  const probeOfChannel = useCallback(
+    (c: LiveChannelItem): ProbeResult | undefined => bestLineProbe(c, (url) => probeResults.get(url)),
+    [probeResults]
+  );
+
   // 先做视图/搜索/排序（不含可用性筛选）：可用性计数必须基于这份列表，
   // 否则点击筛选后 filtered 收缩，两个计数会跟着变小、与实际展示对不上。
   // 分组筛选不在这里做：分组是折叠菜单的一层结构，由 rows 决定哪些分组展开。
   const matched = useMemo(() => {
     let list: LiveChannelItem[];
     if (view === 'fav') {
-      list = channels.filter((c) => favSet.has(c.url));
+      list = channels.filter((c) => channelIsFavorite(c, favSet));
     } else if (view === 'recent') {
-      // 按最近观看时间倒序
+      // 按最近观看时间倒序（最近记录可能存的是多线路里的某一线路）
       list = liveRecent
-        .map((r) => channels.find((c) => c.url === r.url))
-        .filter((c): c is LiveChannelItem => Boolean(c));
+        .map((r) => channels.find((c) => channelHasUrl(c, r.url)))
+        .filter((c, i, arr): c is LiveChannelItem => Boolean(c) && arr.indexOf(c) === i);
     } else {
       list = channels;
     }
     if (normalizedKeyword) {
       list = list.filter((c) => matchesKeyword(c, normalizedKeyword));
     }
-    return sortChannels(list, sortMode, { recentOrder, probeOf: (url) => probeResults.get(url) });
-  }, [channels, favSet, liveRecent, view, normalizedKeyword, sortMode, recentOrder, probeResults]);
+    // sortChannels 的 probeOf 以 url 取值：多线路频道映射到其最佳线路测活结果，
+    // 排序时与列表/分组行的可用性徽标保持同一口径。
+    const probeByUrl = new Map<string, ProbeResult>();
+    for (const c of list) {
+      const p = probeOfChannel(c);
+      if (p) probeByUrl.set(c.url, p);
+    }
+    return sortChannels(list, sortMode, { recentOrder, probeOf: (url) => probeByUrl.get(url) });
+  }, [channels, favSet, liveRecent, view, normalizedKeyword, sortMode, recentOrder, probeOfChannel]);
 
   const filtered = useMemo(
     () =>
       aliveFilter === 'off'
         ? matched
-        : matched.filter((c) => matchesAlive(probeResults.get(c.url), aliveFilter)),
-    [matched, aliveFilter, probeResults]
+        : matched.filter((c) => matchesAlive(probeOfChannel(c), aliveFilter)),
+    [matched, aliveFilter, probeOfChannel]
   );
 
   // 上报筛选排序结果给页面（键盘换台用）；列表存父组件 ref，不触发父组件重渲染。
@@ -152,6 +173,19 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
 
   /** 全部视图且无关键字时按分组折叠展示；收藏/最近/搜索结果保持扁平列表 */
   const accordion = view === 'all' && !normalizedKeyword;
+
+  /** 各分组可播数量（分组行上的「N 可播」提示，需已测活） */
+  const groupAlive = useMemo(() => {
+    const map = new Map<string, number>();
+    if (probeResults.size === 0) return map;
+    for (const c of filtered) {
+      const p = probeOfChannel(c);
+      if (!p?.ok) continue;
+      const k = c.group || '';
+      map.set(k, (map.get(k) ?? 0) + 1);
+    }
+    return map;
+  }, [filtered, probeOfChannel, probeResults.size]);
 
   const rows = useMemo<ListRow[]>(() => {
     if (!accordion) {
@@ -180,6 +214,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
         group: g,
         label: g || '未分组',
         count: list.length,
+        alive: groupAlive.get(g) ?? 0,
         expanded: expandedGroup === g,
       });
       if (expandedGroup === g) {
@@ -187,21 +222,20 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
       }
     }
     return out;
-  }, [accordion, filtered, groups, expandedGroup]);
-
+  }, [accordion, filtered, groups, expandedGroup, groupAlive]);
 
   // 口径与两个筛选按钮一致：绿点=分片级验证且吞吐达标（排除限速源），可播=任何验证级别通过
   const aliveCounts = useMemo(() => {
     let ok = 0;
     let green = 0;
     for (const c of matched) {
-      const p = probeResults.get(c.url);
+      const p = probeOfChannel(c);
       if (!p?.ok) continue;
       ok++;
       if (matchesAlive(p, 'green')) green++;
     }
     return { ok, green };
-  }, [matched, probeResults]);
+  }, [matched, probeOfChannel]);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -248,7 +282,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
   useEffect(() => {
     setCursor(-1);
     if (!currentUrl) return;
-    const target = channelsRef.current.find((c) => c.url === currentUrl);
+    const target = channelsRef.current.find((c) => channelHasUrl(c, currentUrl));
     if (target) setExpandedGroup(target.group || '');
     pendingScroll.current = { kind: 'channel', url: currentUrl };
   }, [currentUrl]);
@@ -260,7 +294,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     const idx = rows.findIndex((r) =>
       pending.kind === 'group'
         ? r.kind === 'group' && r.group === pending.group
-        : r.kind === 'channel' && r.channel.url === pending.url
+        : r.kind === 'channel' && channelHasUrl(r.channel, pending.url)
     );
     // 目标行还没出现（如分组尚未展开）：保留目标，等下一次 rows 变化
     if (idx < 0) return;
@@ -307,51 +341,99 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
     useAppStore.getState().removeLiveRecent(url);
   }, []);
 
+  /** 批量测活：多线路频道展开成全部线路一起测，之后才能按最优线路排序/切线路 */
+  const probeFiltered = useCallback(() => {
+    const targets = filtered.flatMap((c) => channelUrls(c).map((url) => ({ url })));
+    void probe(targets);
+  }, [filtered, probe]);
+
+  const probeTargetCount = useMemo(
+    () => filtered.reduce((sum, c) => sum + channelUrls(c).length, 0),
+    [filtered]
+  );
+
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* 视图 tab */}
+      {/* 视图 tab + 频道总数 */}
       <div className="flex items-center gap-1 px-3 pt-2.5 pb-2 border-b border-line shrink-0">
         {(
           [
-            ['all', `全部${channels.length ? ` ${channels.length}` : ''}`],
-            ['fav', `收藏${liveFavorites.length ? ` ${liveFavorites.length}` : ''}`],
-            ['recent', '最近'],
-          ] as [View, string][]
-        ).map(([v, label]) => (
+            ['all', '全部', channels.length],
+            ['fav', '收藏', liveFavorites.length],
+            ['recent', '最近', Math.min(liveRecent.length, channels.length)],
+          ] as [View, string, number][]
+        ).map(([v, label, count]) => (
           <button
             key={v}
             className={cn(
-              'px-2.5 py-1 rounded-md text-xs transition-colors',
+              'inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs transition-colors',
               view === v ? 'bg-accent/10 text-accent font-medium' : 'text-muted hover:text-content hover:bg-hover'
             )}
             onClick={() => setView(v)}
+            aria-pressed={view === v}
           >
             {label}
+            {count > 0 && (
+              <span
+                className={cn(
+                  'tabular-nums text-[10px] rounded-full px-1 leading-4',
+                  view === v ? 'bg-accent/15 text-accent' : 'bg-chip text-faint'
+                )}
+              >
+                {count}
+              </span>
+            )}
           </button>
         ))}
       </div>
 
       {/* 搜索 + 排序 */}
       <div className="px-3 py-2 shrink-0 flex items-center gap-1.5">
-        <input
-          className="input w-full !py-1.5 text-xs"
-          placeholder="搜索频道 / tvg-id / 分组..."
-          value={keyword}
-          maxLength={60}
-          onChange={(e) => setKeyword(e.target.value)}
-          onKeyDown={(e) => {
-            // 搜索框内按 ↓ 进入列表光标导航；落点取第一个频道行
-            // （分组行也在 rows 里，第 0 行不一定是频道）
-            if (e.key === 'ArrowDown' && rows.length > 0) {
-              e.preventDefault();
-              const first = rows.findIndex((r) => r.kind === 'channel');
-              const target = first >= 0 ? first : 0;
-              setCursor(target);
-              scrollToRow(target);
-              listRef.current?.focus();
-            }
-          }}
-        />
+        <div className="relative flex-1 min-w-0">
+          <Icon
+            name="search"
+            className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-faint"
+          />
+          <input
+            ref={searchRef}
+            className="input w-full !py-1.5 !pl-7 !pr-6 text-xs"
+            placeholder="搜索频道 / tvg-id / 分组..."
+            value={keyword}
+            maxLength={60}
+            onChange={(e) => setKeyword(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setKeyword('');
+                return;
+              }
+              // 搜索框内按 ↓ 进入列表光标导航；落点取第一个频道行
+              // （分组行也在 rows 里，第 0 行不一定是频道）
+              if (e.key === 'ArrowDown' && rows.length > 0) {
+                e.preventDefault();
+                const first = rows.findIndex((r) => r.kind === 'channel');
+                const target = first >= 0 ? first : 0;
+                setCursor(target);
+                scrollToRow(target);
+                listRef.current?.focus();
+              }
+            }}
+          />
+          {keyword && (
+            <button
+              type="button"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-faint hover:text-content transition-colors"
+              aria-label="清空搜索"
+              title="清空搜索（Esc）"
+              onClick={() => {
+                setKeyword('');
+                searchRef.current?.focus();
+              }}
+            >
+              <Icon name="close" className="w-3 h-3" />
+            </button>
+          )}
+        </div>
         <Dropdown
           className="shrink-0 [&>button]:!py-1.5 [&>button]:!px-2 [&>button]:text-xs"
           value={sortMode}
@@ -371,11 +453,12 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
       <div className="flex items-center gap-1.5 px-3 pb-2 shrink-0 flex-wrap">
         <button
           className="btn-ghost btn-sm"
-          disabled={isProbing || filtered.length === 0}
-          onClick={() => void probe(filtered)}
-          title="探测当前列表频道是否可播（分片级校验；量大时自动分批排队跑完，结果 6 小时内有效）"
+          disabled={isProbing || probeTargetCount === 0}
+          onClick={probeFiltered}
+          title="探测当前列表频道是否可播（多线路频道会逐条线路探测，分片级校验；量大时自动分批排队跑完，结果 6 小时内有效）"
         >
-          测活
+          <Icon name="bolt" className="w-3.5 h-3.5" />
+          {isProbing ? '测活中' : '测活'}
         </button>
         {/* 同一操作位按时机切换：测活中=取消（保留已完成结果）；空闲且有结果=清除全部 */}
         {isProbing ? (
@@ -405,38 +488,50 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
             探测中 {formatProbeProgress(probeProgress)}
           </span>
         )}
-        {probeHint && (
-          <span className="text-[10px] text-faint">{probeHint}</span>
-        )}
+        {probeHint && <span className="text-[10px] text-faint">{probeHint}</span>}
         {probeResults.size > 0 && !isProbing && (
           <>
             <button
               className={cn(
-                'shrink-0 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap transition-colors border',
+                'shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap transition-colors border',
                 aliveFilter === 'green'
                   ? 'bg-accent text-on-accent border-accent'
                   : 'bg-chip text-muted border-line hover:text-content hover:bg-hover'
               )}
               onClick={() => setAliveFilter((v) => (v === 'green' ? 'off' : 'green'))}
-              title="只看分片级验证通过的频道"
+              title="只看分片级验证通过且吞吐达标的频道"
+              aria-pressed={aliveFilter === 'green'}
             >
-              绿点 {aliveCounts.green}
+              <span className={cn('w-1.5 h-1.5 rounded-full', aliveFilter === 'green' ? 'bg-on-accent' : 'bg-success')} />
+              流畅 {aliveCounts.green}
             </button>
             <button
               className={cn(
-                'shrink-0 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap transition-colors border',
+                'shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap transition-colors border',
                 aliveFilter === 'ok'
                   ? 'bg-accent text-on-accent border-accent'
                   : 'bg-chip text-muted border-line hover:text-content hover:bg-hover'
               )}
               onClick={() => setAliveFilter((v) => (v === 'ok' ? 'off' : 'ok'))}
               title="看所有验证通过（含直链/清单级弱验证）的频道"
+              aria-pressed={aliveFilter === 'ok'}
             >
+              <span className={cn('w-1.5 h-1.5 rounded-full', aliveFilter === 'ok' ? 'bg-on-accent' : 'bg-warning')} />
               可播 {aliveCounts.ok}
             </button>
           </>
         )}
       </div>
+
+      {/* 测活进度条（细条，在列表顶部） */}
+      {isProbing && probeProgress && probeProgress.total > 0 && (
+        <div className="h-0.5 mx-3 mb-1.5 rounded-full bg-chip overflow-hidden shrink-0">
+          <div
+            className="h-full bg-accent rounded-full transition-all duration-300"
+            style={{ width: `${Math.min(100, (probeProgress.done / probeProgress.total) * 100)}%` }}
+          />
+        </div>
+      )}
 
       {/* 频道/分组列表（容器可聚焦，↑↓/Enter 光标导航） */}
       <div
@@ -486,6 +581,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
                     <GroupRow
                       label={row.label}
                       count={row.count}
+                      alive={probeResults.size > 0 ? row.alive : undefined}
                       expanded={row.expanded}
                       cursor={cursor === vi.index}
                       onClick={() => toggleGroup(row.group)}
@@ -493,11 +589,12 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
                   ) : (
                     <ChannelRow
                       channel={row.channel}
-                      active={row.channel.url === currentUrl}
+                      active={channelHasUrl(row.channel, currentUrl)}
                       cursor={cursor === vi.index}
-                      isFav={favSet.has(row.channel.url)}
-                      probe={probeResults.get(row.channel.url)}
+                      isFav={channelIsFavorite(row.channel, favSet)}
+                      probe={probeOfChannel(row.channel)}
                       logo={row.channel.logo}
+                      lineCount={row.channel.lines?.length ?? 1}
                       imageProxyMode={imageProxyMode}
                       customProxy={customImageProxy}
                       onSelect={onSelect}
@@ -518,12 +615,15 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
 function GroupRow({
   label,
   count,
+  alive,
   expanded,
   cursor,
   onClick,
 }: {
   label: string;
   count: number;
+  /** 已测活时该分组可播数量；undefined 表示尚未测活 */
+  alive?: number;
   expanded: boolean;
   cursor: boolean;
   onClick: () => void;
@@ -539,17 +639,17 @@ function GroupRow({
       )}
       onClick={onClick}
     >
-      <svg
-        className={cn('w-3.5 h-3.5 shrink-0 text-muted transition-transform', expanded && 'rotate-90')}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2.5}
-        aria-hidden="true"
-      >
-        <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
-      </svg>
+      <Icon
+        name="chevronDown"
+        className={cn('w-3 h-3 shrink-0 text-faint transition-transform -rotate-90', expanded && 'rotate-0 text-accent')}
+      />
       <span className="flex-1 min-w-0 truncate text-xs font-medium text-content">{label}</span>
+      {alive != null && (
+        <span className="shrink-0 inline-flex items-center gap-1 text-[10px] text-faint tabular-nums">
+          <span className="w-1.5 h-1.5 rounded-full bg-success/70" />
+          {alive}
+        </span>
+      )}
       <span className="shrink-0 text-[10px] text-faint tabular-nums">{count}</span>
     </button>
   );
@@ -562,6 +662,7 @@ const ChannelRow = memo(function ChannelRow({
   isFav,
   probe,
   logo,
+  lineCount,
   imageProxyMode,
   customProxy,
   onSelect,
@@ -573,6 +674,7 @@ const ChannelRow = memo(function ChannelRow({
   isFav: boolean;
   probe?: ProbeResult;
   logo?: string;
+  lineCount: number;
   imageProxyMode: 'direct' | 'proxy' | 'custom';
   customProxy: string;
   onSelect: (channel: LiveChannelItem) => void;
@@ -663,6 +765,14 @@ const ChannelRow = memo(function ChannelRow({
                 H.265
               </span>
             )}
+            {lineCount > 1 && (
+              <span
+                className="shrink-0 rounded-full bg-chip px-1.5 text-[10px] text-faint tabular-nums"
+                title={`该频道合并了 ${lineCount} 条线路，播放失败可在频道信息栏切换线路`}
+              >
+                {lineCount} 线路
+              </span>
+            )}
           </div>
           {channel.group && (
             <div className="text-[10px] text-faint truncate">{channel.group}</div>
@@ -682,9 +792,7 @@ const ChannelRow = memo(function ChannelRow({
               onRemoveRecent(channel.url);
             }}
           >
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
+            <Icon name="close" className="w-3.5 h-3.5" />
           </button>
         )}
         {/* 收藏星标（移动端常显，桌面 hover 出现） */}

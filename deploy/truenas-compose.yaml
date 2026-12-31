@@ -5,9 +5,9 @@
 #   2) /mnt/nas/media/variety 目录（属主 568:568，ACL 继承同 movies/tv）
 #   3) Jellyfin 后台生成 API Key，填入 JELLYFIN_API_KEY
 #   4) 镜像（二选一）：
-#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.27（amd64+arm64，可匿名拉取），
+#      - CI 已发布公开多架构镜像 ghcr.io/xushouqi/libretv-plus:2.25.28（amd64+arm64，可匿名拉取），
 #        即下方 image 默认值，NAS 上只需 sudo docker pull；
-#      - 或本地构建 docker build -t libretv-nas:2.25.27 . 后把 image 改回 libretv-nas:2.25.27。
+#      - 或本地构建 docker build -t libretv-nas:2.25.28 . 后把 image 改回 libretv-nas:2.25.28。
 #   ⚠️ 若 NAS 上 curl/docker pull 报 DNS 解析失败，先修 /etc/resolv.conf 的旧 IPv6 DNS
 #      （见操作单 §1.0：2408:820c:3448:cb40::1 已随前缀轮换失效，改为 223.5.5.5）。
 #
@@ -20,8 +20,8 @@
 
 services:
   libretv:
-    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.27
-    image: ghcr.io/xushouqi/libretv-plus:2.25.27
+    # CI 产物（多架构，匿名可拉）；本地构建则改为 libretv-nas:2.25.28
+    image: ghcr.io/xushouqi/libretv-plus:2.25.28
     container_name: libretv
     restart: unless-stopped
     user: "568:568"
@@ -37,7 +37,12 @@ services:
       - MAX_RETRIES=0
       # —— 预置点播源（照搬云端 .env）——
       - DEFAULT_SOURCES=[{"name":"量子资源","url":"https://lzizy.net/api.php/provide/vod"},{"name":"360资源","url":"https://360zy.com/api.php/provide/vod"},{"name":"红牛资源","url":"https://www.hongniuzy2.com/api.php/provide/vod"},{"name":"无尽资源","url":"https://api.wujinapi.com/api.php/provide/vod"},{"name":"非凡资源","url":"https://api.ffzyapi.com/api.php/provide/vod"},{"name":"魔都资源","url":"https://www.mdzyapi.com/api.php/provide/vod"}]
-      - DEFAULT_LIVE_SOURCES=[{"name":"zbds 国内直播","url":"https://live.zbds.top/tv/iptv4.m3u"},{"name":"iptv-org 中国","url":"https://iptv-org.github.io/iptv/countries/cn.m3u"},{"name":"iptv-org 中文","url":"https://iptv-org.github.io/iptv/languages/zho.m3u"}]
+      # 直播预置源（2.25.28 精简）：zbds 国内直播（306 频道，264 可用）+ iptv-org 中文（246 频道，约 70 可用，补齐地方台与境外中文台）；
+      # 原 iptv-org 中国与中文源 51/54 条流地址完全重复、独有可用仅 3 条，已移除。同名频道跨源合并为多线路。
+      # zbds 节目单：其 M3U 头 x-tvg-url 指向 http://epg.51zmt.top:8000/e.xml（302 → https dl.51zmt.top），这里直接配 https gz 版。
+      # 注意：修改预置源后需升级 src/lib/env-live-sources.ts 的 key 前缀（当前 envlive3_），否则老客户端不会自动勾选新预置源。
+      # iptv-org 中文的频道名是英文（Hunan TV / Zhejiang Satellite TV 等），EPG 也复用 51zmt + 服务端英文台名别名表匹配（约 40 个卫视/央视可命中）。
+      - DEFAULT_LIVE_SOURCES=[{"name":"zbds 国内直播","url":"https://live.zbds.top/tv/iptv4.m3u","epg":"https://dl.51zmt.top/dl/e.xml.gz"},{"name":"iptv-org 中文","url":"https://iptv-org.github.io/iptv/languages/zho.m3u","epg":"https://dl.51zmt.top/dl/e.xml.gz"}]
       # —— 媒体库入库 ——
       - LIBRARY_ROOT=/media
       - LIBRARY_TMP_DIR=/media/.libretv-tmp

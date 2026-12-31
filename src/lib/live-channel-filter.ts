@@ -78,6 +78,72 @@ export function probeRank(probe: ProbeLike | undefined): number {
   return probe.timedOut ? 3 : 4;
 }
 
+/** 多线路频道涉及的全部 URL（去重；未合并的单线路频道即自身 url） */
+function lineUrlsOf(channel: { url: string; lines?: Array<{ url: string }> }): string[] {
+  const set = new Set<string>();
+  if (channel.url) set.add(channel.url);
+  for (const l of channel.lines ?? []) {
+    if (l.url) set.add(l.url);
+  }
+  return [...set];
+}
+
+/**
+ * 多线路频道取「最佳线路」的测活结果：按 probeRank 最优，
+ * 同级优先吞吐更高（kbps）。单线路频道等价于直接取自身结果。
+ */
+export function bestLineProbe<T extends ProbeLike>(
+  channel: { url: string; lines?: Array<{ url: string }> },
+  probeOf: (url: string) => T | undefined
+): T | undefined {
+  let best: T | undefined;
+  for (const url of lineUrlsOf(channel)) {
+    const p = probeOf(url);
+    if (!p) continue;
+    if (!best) {
+      best = p;
+      continue;
+    }
+    const rank = probeRank(p) - probeRank(best);
+    if (rank < 0) best = p;
+    else if (rank === 0) {
+      const pk = p.kbps ?? -1;
+      const bk = best.kbps ?? -1;
+      if (pk > bk) best = p;
+    }
+  }
+  return best;
+}
+
+/**
+ * 多线路频道里挑一条「首选线路」：未测活时取主线路；
+ * 已测活时按 probeRank 选最优线路（绿点优先），返回其 URL 与测活结果。
+ * 供切台时在有可用线路的情况下自动避开已失效的线路。
+ */
+export function pickPreferredLine<T extends ProbeLike>(
+  channel: { url: string; lines?: Array<{ url: string }> },
+  probeOf: (url: string) => T | undefined
+): { url: string; probe?: T; switched: boolean } {
+  const urls = lineUrlsOf(channel);
+  let bestUrl = channel.url;
+  let best: T | undefined;
+  for (const url of urls) {
+    const p = probeOf(url);
+    if (!p) continue;
+    if (!best) {
+      best = p;
+      bestUrl = url;
+      continue;
+    }
+    const rank = probeRank(p) - probeRank(best);
+    if (rank < 0 || (rank === 0 && (p.kbps ?? -1) > (best.kbps ?? -1))) {
+      best = p;
+      bestUrl = url;
+    }
+  }
+  return { url: bestUrl, probe: best, switched: bestUrl !== channel.url };
+}
+
 export interface SortContext {
   /** url → 最近观看序（liveRecent 下标，越小越近） */
   recentOrder?: Map<string, number>;

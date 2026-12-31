@@ -119,6 +119,38 @@ describe('fetchUpstream 安全跳转', () => {
     expect(thrown2.name).toBe('TimeoutError');
   });
 
+  it('retries 在超时后仍会真正重试（每次尝试使用独立超时信号，不被首次超时永久置为 aborted）', async () => {
+    // 模拟：第一次调用被 timeout 中断（signal aborted），第二次成功。
+    // 旧实现共享同一个 AbortSignal.timeout 于整个循环，首次超时后 signal 永久 aborted，
+    // 重试必然立刻失败——直播源偶发连接超时后重试形同虚设。
+    let calls = 0;
+    const fn = vi.fn(async (_url: string, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        throw timeout;
+      }
+      // 第二次尝试时 signal 不应已经处于 aborted 状态
+      expect((init?.signal as AbortSignal).aborted).toBe(false);
+      return new Response('ok', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fn);
+    const res = await fetchUpstream(PUBLIC_URL, { retries: 1, timeoutMs: 50 });
+    expect(res.status).toBe(200);
+    expect(fn.mock.calls.length).toBe(2);
+  });
+
+  it('外部 signal 已中断时不重试，立即抛出', async () => {
+    const controller = new AbortController();
+    controller.abort(new DOMException('user abort', 'AbortError'));
+    const fn = vi.fn(async () => {
+      throw new DOMException('user abort', 'AbortError');
+    });
+    vi.stubGlobal('fetch', fn);
+    await expect(fetchUpstream(PUBLIC_URL, { retries: 3, signal: controller.signal })).rejects.toThrow();
+    expect(fn.mock.calls.length).toBe(1);
+  });
+
   it('cause 本身就是超时/中断时也不包装', async () => {
     const err = Object.assign(new TypeError('fetch failed'), {
       cause: Object.assign(new Error('Request timed out'), { code: 'UND_ERR_HEADERS_TIMEOUT', name: 'HeadersTimeoutError' }),

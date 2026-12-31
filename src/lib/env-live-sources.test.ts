@@ -16,7 +16,7 @@ describe('getEnvLiveSources', () => {
     expect(getEnvLiveSources()).toEqual([]);
   });
 
-  it('按序生成 key，前缀为 envlive2_（升级前缀使调整后的预置源对所有客户端重新自动启用）', () => {
+  it('按序生成 key，前缀为 envlive3_（升级前缀使调整后的预置源对所有客户端重新自动启用）', () => {
     process.env.DEFAULT_LIVE_SOURCES = JSON.stringify([
       { name: 'zbds 国内直播', url: 'https://live.zbds.top/tv/iptv4.m3u/' },
       { name: 'iptv-org 中国', url: 'https://iptv-org.github.io/iptv/countries/cn.m3u', epg: ' https://epg.example.com/e.xml ' },
@@ -24,13 +24,13 @@ describe('getEnvLiveSources', () => {
 
     expect(getEnvLiveSources()).toEqual([
       {
-        key: 'envlive2_0',
+        key: 'envlive3_0',
         name: 'zbds 国内直播',
         url: 'https://live.zbds.top/tv/iptv4.m3u',
         epg: undefined,
       },
       {
-        key: 'envlive2_1',
+        key: 'envlive3_1',
         name: 'iptv-org 中国',
         url: 'https://iptv-org.github.io/iptv/countries/cn.m3u',
         epg: 'https://epg.example.com/e.xml',
@@ -38,7 +38,7 @@ describe('getEnvLiveSources', () => {
     ]);
   });
 
-  it('所有 key 前缀必须是 envlive2_，不得回退到 envlive_', () => {
+  it('所有 key 前缀必须是 envlive3_，不得回退到旧前缀 envlive2_/envlive_', () => {
     process.env.DEFAULT_LIVE_SOURCES = JSON.stringify([
       { name: 'A', url: 'https://a.example.com/a.m3u' },
       { name: 'B', url: 'https://b.example.com/b.m3u' },
@@ -46,9 +46,9 @@ describe('getEnvLiveSources', () => {
     ]);
 
     const keys = getEnvLiveSources().map((s) => s.key);
-    expect(keys).toEqual(['envlive2_0', 'envlive2_1', 'envlive2_2']);
-    expect(keys.every((k) => k.startsWith('envlive2_'))).toBe(true);
-    expect(keys.some((k) => k.startsWith('envlive_'))).toBe(false);
+    expect(keys).toEqual(['envlive3_0', 'envlive3_1', 'envlive3_2']);
+    expect(keys.every((k) => k.startsWith('envlive3_'))).toBe(true);
+    expect(keys.some((k) => k.startsWith('envlive2_') || k.startsWith('envlive_'))).toBe(false);
   });
 
   it('解析失败时告警并整体忽略', () => {

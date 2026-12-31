@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LIBRARY_PLAYBACK_SOURCE_KEY,
   buildLibraryWatchUrl,
+  collectSubscribedItemIds,
   countLibraryBrowseByKind,
   describeEpisodeNumbers,
   filterLibraryBrowseItems,
@@ -11,6 +12,7 @@ import {
   isLibraryLocalPosterUrl,
   libraryPlaybackTitle,
   normalizeLibraryBrowseResponse,
+  normalizeSubscriptionTitle,
   resolveLibraryEpisodeIndex,
   sortLibraryBrowseItems,
   type LibraryBrowseFilterKind,
@@ -100,12 +102,62 @@ describe('filterLibraryBrowseItems', () => {
     expect(filterLibraryBrowseItems([], 'all', 'x')).toEqual([]);
     expect(filterLibraryBrowseItems(null as unknown as LibraryBrowseItem[], 'all', 'x')).toEqual([]);
   });
+
+  it('订阅筛选：只保留在库的订阅剧集，不受电影/综艺干扰', () => {
+    const ids = new Set<string>([TV.id, VARIETY.id]);
+    expect(filterLibraryBrowseItems(items, 'subscribed', '', ids).map((i) => i.id)).toEqual([TV.id, VARIETY.id]);
+    // 关键词与订阅条件同时生效
+    expect(filterLibraryBrowseItems(items, 'subscribed', '综艺', ids).map((i) => i.id)).toEqual([VARIETY.id]);
+    // 没有订阅命中时返回空
+    expect(filterLibraryBrowseItems(items, 'subscribed', '', new Set())).toEqual([]);
+  });
+});
+
+describe('collectSubscribedItemIds / normalizeSubscriptionTitle', () => {
+  it('片名归一化：去年份后缀、去非法字符、统一小写', () => {
+    expect(normalizeSubscriptionTitle('两京十五日 (2026)')).toBe(normalizeSubscriptionTitle('两京十五日'));
+    expect(normalizeSubscriptionTitle('两京十五日(2026)')).toBe('两京十五日');
+    expect(normalizeSubscriptionTitle('  ')).toBe('');
+    expect(normalizeSubscriptionTitle(undefined)).toBe('');
+  });
+
+  it('按片名或剧目录名匹配剧集/综艺，电影不参与订阅', () => {
+    const movieSub = item({ id: 'movie:x', kind: 'movie', title: '某电影' });
+    const ids = collectSubscribedItemIds(
+      [MOVIE, TV, VARIETY, movieSub],
+      [{ title: '两京十五日 (2026)' }, { title: '某综艺' }, { title: '某电影' }]
+    );
+    expect(ids.has(TV.id)).toBe(true);
+    expect(ids.has(VARIETY.id)).toBe(true);
+    expect(ids.has(MOVIE.id)).toBe(false);
+    expect(ids.has(movieSub.id)).toBe(false);
+  });
+
+  it('无订阅或空输入时返回空集合', () => {
+    expect(collectSubscribedItemIds([MOVIE, TV], []).size).toBe(0);
+    expect(collectSubscribedItemIds([MOVIE, TV], null).size).toBe(0);
+    expect(collectSubscribedItemIds([], [{ title: '两京十五日' }]).size).toBe(0);
+  });
 });
 
 describe('countLibraryBrowseByKind', () => {
   it('统计各类型数量', () => {
     const counts = countLibraryBrowseByKind([MOVIE, TV, VARIETY, item({ id: 'x', kind: 'movie', title: 'x' })]);
-    expect(counts).toEqual<Record<LibraryBrowseFilterKind, number>>({ all: 4, movie: 2, tv: 1, variety: 1 });
+    expect(counts).toEqual<Record<LibraryBrowseFilterKind, number>>({
+      all: 4,
+      movie: 2,
+      tv: 1,
+      variety: 1,
+      subscribed: 0,
+    });
+  });
+
+  it('订阅栏计数只算命中订阅的条目', () => {
+    const ids = new Set<string>([TV.id]);
+    const counts = countLibraryBrowseByKind([MOVIE, TV, VARIETY], ids);
+    expect(counts.subscribed).toBe(1);
+    expect(counts.all).toBe(3);
+    expect(counts.tv).toBe(1);
   });
 });
 

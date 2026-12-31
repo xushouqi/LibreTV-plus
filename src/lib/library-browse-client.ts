@@ -11,9 +11,12 @@ import type {
   LibraryBrowseItem,
   LibraryBrowseResponse,
   LibraryKind,
+  LibrarySubscription,
 } from './library-client';
+import { sanitizeName } from './library-naming';
 
-export type LibraryBrowseFilterKind = 'all' | LibraryKind;
+/** 媒体库页筛选标签：全部 / 电影 / 剧集 / 综艺 / 订阅（订阅中的剧集单独成栏） */
+export type LibraryBrowseFilterKind = 'all' | LibraryKind | 'subscribed';
 
 /** 媒体库播放在 /watch 里使用的伪源 key */
 export const LIBRARY_PLAYBACK_SOURCE_KEY = 'library';
@@ -29,26 +32,77 @@ function searchTextOf(item: LibraryBrowseItem): string {
     .toLowerCase();
 }
 
-/** 按类型与关键词筛选媒体库条目 */
+/** 空集合常量（筛选「订阅」但未拿到订阅数据时使用，避免每次新建） */
+const NO_SUBSCRIBED_IDS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * 订阅片名归一化：去路径非法字符、去末尾年份后缀（「三体 (2023)」→「三体」）、统一小写。
+ * 与 library-subscriptions 的 normalizeShowTitle、library-index 的 baseNameOfShowDir 同规则，
+ * 保证订阅片名与媒体库条目的 title / showName 能对上。
+ */
+export function normalizeSubscriptionTitle(raw: string | undefined): string {
+  const cleaned = sanitizeName(raw || '', '');
+  if (!cleaned) return '';
+  const base = cleaned.replace(/\s*\((?:19|20)\d{2}\)\s*$/, '').trim();
+  return (base || cleaned).toLowerCase();
+}
+
+/**
+ * 找出被订阅的媒体库条目 id 集合。
+ *
+ * 匹配规则：电影不参与（订阅只针对剧集/综艺）；用条目的 title 与 showName（剧目录名）
+ * 各自归一化后与订阅片名比对，任一命中即视为「订阅中」。
+ * 未入库的新集不算条目 —— 本集合只用于把「已订阅且已在库」的条目单独成栏。
+ */
+export function collectSubscribedItemIds(
+  items: LibraryBrowseItem[],
+  subscriptions: Array<Pick<LibrarySubscription, 'title'>> | null | undefined
+): Set<string> {
+  const keys = new Set<string>();
+  for (const sub of subscriptions || []) {
+    const key = normalizeSubscriptionTitle(sub?.title);
+    if (key) keys.add(key);
+  }
+  const ids = new Set<string>();
+  if (keys.size === 0) return ids;
+  for (const item of items || []) {
+    if (!item || item.kind === 'movie') continue;
+    const byTitle = normalizeSubscriptionTitle(item.title);
+    const byShowName = normalizeSubscriptionTitle(item.showName);
+    if ((byTitle && keys.has(byTitle)) || (byShowName && keys.has(byShowName))) ids.add(item.id);
+  }
+  return ids;
+}
+
+/** 按类型与关键词筛选媒体库条目；kind='subscribed' 时只保留在库的订阅剧集 */
 export function filterLibraryBrowseItems(
   items: LibraryBrowseItem[],
   kind: LibraryBrowseFilterKind,
-  query: string
+  query: string,
+  subscribedIds: ReadonlySet<string> = NO_SUBSCRIBED_IDS
 ): LibraryBrowseItem[] {
   const q = query.trim().toLowerCase();
   return (items || []).filter((item) => {
-    if (kind !== 'all' && item.kind !== kind) return false;
+    if (kind === 'subscribed') {
+      if (!subscribedIds.has(item.id)) return false;
+    } else if (kind !== 'all' && item.kind !== kind) {
+      return false;
+    }
     if (!q) return true;
     return searchTextOf(item).includes(q);
   });
 }
 
-/** 统计各类型条目数（筛选标签上的数字） */
-export function countLibraryBrowseByKind(items: LibraryBrowseItem[]): Record<LibraryBrowseFilterKind, number> {
-  const counts: Record<LibraryBrowseFilterKind, number> = { all: 0, movie: 0, tv: 0, variety: 0 };
+/** 统计各类型条目数（筛选标签上的数字）；subscribed 只统计在库的订阅剧集 */
+export function countLibraryBrowseByKind(
+  items: LibraryBrowseItem[],
+  subscribedIds: ReadonlySet<string> = NO_SUBSCRIBED_IDS
+): Record<LibraryBrowseFilterKind, number> {
+  const counts: Record<LibraryBrowseFilterKind, number> = { all: 0, movie: 0, tv: 0, variety: 0, subscribed: 0 };
   for (const item of items || []) {
     counts.all++;
     if (item.kind === 'movie' || item.kind === 'tv' || item.kind === 'variety') counts[item.kind]++;
+    if (subscribedIds.has(item.id)) counts.subscribed++;
   }
   return counts;
 }

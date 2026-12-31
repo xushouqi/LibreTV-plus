@@ -17,6 +17,7 @@ import { useAppStore } from '@/lib/store';
 import { LIBRARY_KIND_LABEL, type LibraryBrowseItem } from '@/lib/library-client';
 import {
   buildLibraryWatchUrl,
+  collectSubscribedItemIds,
   countLibraryBrowseByKind,
   describeEpisodeNumbers,
   formatEpisodeDuration,
@@ -77,11 +78,33 @@ export default function LibraryPage() {
   });
   const items = useMemo(() => browseQuery.data?.items ?? [], [browseQuery.data]);
 
-  const counts = useMemo(() => countLibraryBrowseByKind(items), [items]);
+  /**
+   * 订阅列表：用于媒体库页「订阅」栏目（只保留在库的订阅剧集）。
+   * 失败时静默降级为空列表 —— 订阅接口异常不应影响媒体库浏览本身。
+   */
+  const subsQuery = useQuery({
+    queryKey: ['library-subscriptions'],
+    queryFn: async () => {
+      try {
+        const res = await api.librarySubscriptions();
+        return res.subscriptions;
+      } catch {
+        return [];
+      }
+    },
+    enabled: verified,
+    staleTime: 30_000,
+  });
+  const subscribedIds = useMemo(
+    () => collectSubscribedItemIds(items, subsQuery.data),
+    [items, subsQuery.data]
+  );
+
+  const counts = useMemo(() => countLibraryBrowseByKind(items, subscribedIds), [items, subscribedIds]);
   const visible = useMemo(() => {
-    const filtered = filterLibraryBrowseItems(items, kind, query);
+    const filtered = filterLibraryBrowseItems(items, kind, query, subscribedIds);
     return sortLibraryBrowseItems(filtered, sort);
-  }, [items, kind, query, sort]);
+  }, [items, kind, query, sort, subscribedIds]);
 
   const openItem = useMemo(() => items.find((it) => it.id === openItemId) ?? null, [items, openItemId]);
 
@@ -171,7 +194,7 @@ export default function LibraryPage() {
         setOpenItemId((prev) => (prev === deleteTarget.itemId ? null : prev));
       }
       setDeleteTarget(null);
-      await browseQuery.refetch();
+      await Promise.all([browseQuery.refetch(), subsQuery.refetch()]);
     } catch (err) {
       toast(err instanceof ApiError ? err.message : '删除失败', 'error');
     } finally {
@@ -200,13 +223,17 @@ export default function LibraryPage() {
                 <span className="ml-2 text-faint/80">
                   共 {items.length} 项 · {counts.movie} 部电影 · {counts.tv} 部剧集
                   {counts.variety > 0 && ` · ${counts.variety} 部综艺`}
+                  {counts.subscribed > 0 && ` · ${counts.subscribed} 部订阅中`}
                 </span>
               )}
             </p>
           </div>
           <button
             className="btn-ghost btn-sm"
-            onClick={() => browseQuery.refetch()}
+            onClick={() => {
+              void browseQuery.refetch();
+              void subsQuery.refetch();
+            }}
             disabled={browseQuery.isFetching}
             title="重新扫描媒体库目录"
           >
@@ -215,7 +242,7 @@ export default function LibraryPage() {
           </button>
         </div>
 
-        {/* 筛选：类型 + 关键词 + 排序 */}
+        {/* 筛选：类型 + 订阅 + 关键词 + 排序 */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 rounded-lg bg-surface-raised p-1" role="tablist" aria-label="按类型筛选">
             {(
@@ -224,6 +251,7 @@ export default function LibraryPage() {
                 ['movie', LIBRARY_KIND_LABEL.movie],
                 ['tv', LIBRARY_KIND_LABEL.tv],
                 ['variety', LIBRARY_KIND_LABEL.variety],
+                ['subscribed', '订阅'],
               ] as Array<[LibraryBrowseFilterKind, string]>
             ).map(([value, label]) => (
               <button
@@ -296,7 +324,24 @@ export default function LibraryPage() {
             }
           />
         ) : visible.length === 0 ? (
-          <EmptyState icon="search" title="没有匹配的媒体库条目" description="换个关键词或切换类型试试。" variant="boxed" />
+          kind === 'subscribed' && subsQuery.isLoading ? (
+            // 订阅列表还在加载：先不展示「没有订阅」空态，避免一闪而过的误判
+            <LoadingState label="正在读取订阅..." />
+          ) : kind === 'subscribed' ? (
+            <EmptyState
+              icon="clock"
+              title="没有订阅中的剧集"
+              description="订阅一部剧后，它的已入库剧集会自动出现在这里。可以先去搜索页打开详情，点「订阅」或在「入库」弹窗里勾选订阅追更。"
+              variant="boxed"
+              action={
+                <button className="btn-primary btn-sm" onClick={() => router.push('/')}>
+                  去搜索影片
+                </button>
+              }
+            />
+          ) : (
+            <EmptyState icon="search" title="没有匹配的媒体库条目" description="换个关键词或切换类型试试。" variant="boxed" />
+          )
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
             {visible.map((item) => (
@@ -307,6 +352,7 @@ export default function LibraryPage() {
                 onPosterFail={() => setFailedPoster((prev) => new Set(prev).add(item.id))}
                 onClick={() => onItemClick(item)}
                 onDelete={() => askDeleteItem(item)}
+                subscribed={subscribedIds.has(item.id)}
                 imageProxyMode={imageProxyMode}
                 customImageProxy={customImageProxy}
               />
@@ -405,6 +451,7 @@ function LibraryCard({
   onPosterFail,
   onClick,
   onDelete,
+  subscribed,
   imageProxyMode,
   customImageProxy,
 }: {
@@ -413,6 +460,8 @@ function LibraryCard({
   onPosterFail: () => void;
   onClick: () => void;
   onDelete: () => void;
+  /** 该条目是否命中订阅追更（卡片角标「订阅中」） */
+  subscribed: boolean;
   imageProxyMode: 'direct' | 'proxy' | 'custom';
   customImageProxy: string;
 }) {
@@ -460,6 +509,14 @@ function LibraryCard({
           {item.kind !== 'movie' && (
             <span className="absolute left-1.5 top-8 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
               {item.episodes.length} 集
+            </span>
+          )}
+          {subscribed && (
+            <span
+              className="absolute left-1.5 top-[60px] rounded bg-accent/85 px-1.5 py-0.5 text-[10px] text-white"
+              title="已订阅追更"
+            >
+              订阅中
             </span>
           )}
         </div>

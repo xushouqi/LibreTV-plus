@@ -50,6 +50,47 @@ export function clampSegmentSeconds(raw: string | number | undefined | null): nu
   return Math.min(Math.max(n, MIN_TRANSCODE_SEGMENT_SECONDS), MAX_TRANSCODE_SEGMENT_SECONDS);
 }
 
+/** ffprobe 探测到的单条音轨（按音频流顺序，ordinal 即 `-map 0:a:<ordinal>` 的序号） */
+export interface LibraryAudioTrack {
+  /** ffprobe 流索引（绝对索引） */
+  index: number;
+  /** 音频流内部的顺序号（0 起；`-map 0:a:<ordinal>`） */
+  ordinal: number;
+  /** 音频编码名，如 aac / ac3 / eac3 / dts / flac */
+  codec?: string;
+  /** 声道数（如 2 / 6 / 8） */
+  channels?: number;
+  /** 声道布局（如 stereo / 5.1(side) / 7.1） */
+  channelLayout?: string;
+  /** 采样率（Hz） */
+  sampleRate?: number;
+  /** 码率（bit/s） */
+  bitrate?: number;
+  /** 语言标签（ffprobe 原样，如 chi / eng / jpn / und） */
+  language?: string;
+  /** 标题（tags.title，如「国语配音」「Commentary」） */
+  title?: string;
+  /** 是否默认音轨（disposition.default） */
+  isDefault?: boolean;
+}
+
+/**
+ * ffprobe 探测到的内嵌字幕流。
+ * 位图字幕（hdmv_pgs_subtitle / dvd_subtitle 等）标记 bitmap=true，不能直接转 WebVTT。
+ */
+export interface LibraryEmbeddedSubtitle {
+  /** ffprobe 流索引（绝对索引，用于 `-map 0:<index>` 提取） */
+  index: number;
+  /** 字幕编码名，如 subrip / ass / ssa / webvtt / mov_text / hdmv_pgs_subtitle */
+  codec?: string;
+  language?: string;
+  title?: string;
+  isDefault?: boolean;
+  isForced?: boolean;
+  /** 位图字幕（需要 OCR，无法直接转文本） */
+  bitmap?: boolean;
+}
+
 /** ffprobe 探测出的媒体编码信息（缺省表示探测失败/未知） */
 export interface LibraryMediaCodecs {
   /** 视频编码名，如 h264 / hevc / vp9 */
@@ -67,6 +108,10 @@ export interface LibraryMediaCodecs {
   /** 画面宽高（像素） */
   width?: number;
   height?: number;
+  /** 全部音轨（含编码/声道/语言/标题/默认标记；无音轨为空数组或 undefined） */
+  audioTracks?: LibraryAudioTrack[];
+  /** 全部内嵌字幕流（文本类可提取转 VTT，位图类标记 bitmap） */
+  subtitleTracks?: LibraryEmbeddedSubtitle[];
 }
 
 /** 允许直连播放的视频编码（浏览器与安卓都能解的通用子集） */
@@ -211,32 +256,58 @@ export function transcodeSegmentStart(
   return idx * transcodeSegmentDuration(fps, segmentSeconds);
 }
 
-/** 生成单个分片的地址（path + seg + 签名） */
+/** 生成单个分片的地址（path + seg + 签名；audio>0 时带 audio 参数选择音轨） */
 export function libraryTranscodeSegmentUrl(
   relPath: string,
   seg: number,
   exp: string | number,
-  sig: string
+  sig: string,
+  audioOrdinal?: number
 ): string {
   const params = new URLSearchParams();
   params.set('path', relPath);
   params.set('seg', String(seg));
+  if (audioOrdinal && audioOrdinal > 0) params.set('audio', String(audioOrdinal));
   params.set('exp', String(exp));
   params.set('sig', sig);
   return `${LIBRARY_TRANSCODE_SEGMENT_ROUTE}?${params.toString()}`;
 }
 
-/** 生成播放列表地址（/api/library/transcode.m3u8?path=..&exp=..&sig=..） */
+/** 生成播放列表地址（/api/library/transcode.m3u8?path=..&exp=..&sig=..；audio>0 时带 audio 参数） */
 export function libraryTranscodePlaylistUrl(
   relPath: string,
   exp: string | number,
-  sig: string
+  sig: string,
+  audioOrdinal?: number
 ): string {
   const params = new URLSearchParams();
   params.set('path', relPath);
+  if (audioOrdinal && audioOrdinal > 0) params.set('audio', String(audioOrdinal));
   params.set('exp', String(exp));
   params.set('sig', sig);
   return `${LIBRARY_TRANSCODE_PLAYLIST_ROUTE}?${params.toString()}`;
+}
+
+/** 解析音轨序号参数（`audio=<非负整数>`）；缺省/非法返回 null */
+export function parseTranscodeAudioParam(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  return n;
+}
+
+/**
+ * 从转码地址里取音轨序号（缺省 0）。
+ * 用于分段缓存 key 与换音轨时重建播放链路。
+ */
+export function audioOrdinalFromUrl(url: string | null | undefined): number {
+  if (!url || typeof url !== 'string') return 0;
+  const q = url.indexOf('?');
+  if (q < 0) return 0;
+  const raw = new URLSearchParams(url.slice(q + 1).split('#')[0]).get('audio');
+  return parseTranscodeAudioParam(raw) ?? 0;
 }
 
 /** 媒体库播放地址的路径前缀（直连文件） */
@@ -307,6 +378,8 @@ export interface TranscodePlaylistInput {
   sig: string;
   /** 分片时长（秒），缺省用默认值 */
   segmentSeconds?: number;
+  /** 选中的音轨序号（对应 LibraryAudioTrack.ordinal；缺省/0 用第一路音轨） */
+  audioOrdinal?: number;
 }
 
 /**
@@ -314,6 +387,9 @@ export interface TranscodePlaylistInput {
  *
  * 用 VOD 而不是 EVENT：hls.js 见到 ENDLIST 就按点播处理（可自由拖动、不反复拉列表）；
  * 分片本身仍是**按需**在请求时才转码（见 service），没看过的分段不会浪费 CPU。
+ *
+ * 音轨切换：`audioOrdinal > 0` 时每个分片 URL 带 `audio=<ordinal>`，分片路由据此
+ * 只把该音轨转成 AAC（缓存目录也按音轨分开，互不覆盖）。
  *
  * 时长未知（<=0）返回 null，由调用方回退到直连地址。
  */
@@ -331,7 +407,7 @@ export function buildTranscodePlaylist(input: TranscodePlaylistInput): string | 
   ];
   for (let i = 0; i < count; i += 1) {
     lines.push(`#EXTINF:${transcodeSegmentDurationAt(i, dur, input.fps, seg).toFixed(3)},`);
-    lines.push(libraryTranscodeSegmentUrl(input.relPath, i, input.exp, input.sig));
+    lines.push(libraryTranscodeSegmentUrl(input.relPath, i, input.exp, input.sig, input.audioOrdinal));
   }
   lines.push('#EXT-X-ENDLIST');
   return lines.join('\n') + '\n';

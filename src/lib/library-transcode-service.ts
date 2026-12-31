@@ -14,10 +14,13 @@ import {
   transcodeSegmentCount,
   transcodeSegmentDuration,
   transcodeSegmentStart,
+  type LibraryAudioTrack,
+  type LibraryEmbeddedSubtitle,
   type LibraryMediaCodecs,
   type TranscodeProfile,
 } from './library-transcode';
 import { signLibraryFile } from './library-sign';
+import { isBitmapSubtitleCodec } from './library-subtitle';
 
 /**
  * 媒体库「按需转码」执行层（方案 C）：
@@ -96,8 +99,8 @@ interface TranscodeFileState {
   lastAccessAt: number;
   /** 空闲清理定时器 */
   idleTimer?: ReturnType<typeof setTimeout>;
-  /** 正在转码的分片号 → Promise（同一分片并发请求合并） */
-  inflight: Map<number, Promise<void>>;
+  /** 正在转码的分片 key（`<audioOrdinal>:<seg>`）→ Promise（同一分片并发请求合并） */
+  inflight: Map<string, Promise<void>>;
 }
 
 interface TranscodeState {
@@ -146,14 +149,24 @@ export function transcodeCacheKey(relPath: string): string {
   return crypto.createHash('sha1').update(relPath, 'utf8').digest('hex').slice(0, 16);
 }
 
-/** 该相对路径对应的分片缓存目录（绝对路径） */
-export function transcodeFileDir(relPath: string, tmpDir?: string): string {
-  return path.join(transcodeCacheDir(tmpDir), transcodeCacheKey(relPath));
+/**
+ * 该相对路径对应的分片缓存目录（绝对路径）。
+ * 音轨维度：`audioOrdinal > 0` 时放进 `<relHash>/a<ordinal>/` 子目录，
+ * 第一路音轨（0）仍在 `<relHash>/` 根下（兼容历史缓存布局，不清理也不命中错）。
+ */
+export function transcodeFileDir(relPath: string, tmpDir?: string, audioOrdinal = 0): string {
+  const base = path.join(transcodeCacheDir(tmpDir), transcodeCacheKey(relPath));
+  return audioOrdinal > 0 ? path.join(base, `a${audioOrdinal}`) : base;
 }
 
-/** 单分片产物文件路径 */
-export function transcodeSegmentFile(relPath: string, seg: number, tmpDir?: string): string {
-  return path.join(transcodeFileDir(relPath, tmpDir), `seg_${seg}.ts`);
+/** 单分片产物文件路径（audioOrdinal > 0 时按音轨分目录，互不覆盖） */
+export function transcodeSegmentFile(
+  relPath: string,
+  seg: number,
+  tmpDir?: string,
+  audioOrdinal = 0
+): string {
+  return path.join(transcodeFileDir(relPath, tmpDir, audioOrdinal), `seg_${seg}.ts`);
 }
 
 // —— ffprobe 探测 ——
@@ -210,6 +223,7 @@ function runProcess(
 
 /** ffprobe 输出 JSON 里需要的字段 */
 interface FfprobeStream {
+  index?: number;
   codec_type?: string;
   codec_name?: string;
   profile?: string;
@@ -219,6 +233,11 @@ interface FfprobeStream {
   avg_frame_rate?: string;
   r_frame_rate?: string;
   duration?: string;
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: string | number;
+  bit_rate?: string | number;
+  disposition?: { default?: number; forced?: number; attached_pic?: number; [k: string]: number | undefined };
   tags?: Record<string, string>;
 }
 interface FfprobeResult {
@@ -243,6 +262,13 @@ function parseFrameRate(raw: string | undefined): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+/** 流标签里取语言（ffprobe 的 tags.language；空/und 视为未知） */
+function streamLanguage(s: FfprobeStream): string | undefined {
+  const lang = (s.tags?.language || s.tags?.LANGUAGE || '').trim().toLowerCase();
+  if (!lang || lang === 'und' || lang === 'unknown') return undefined;
+  return lang;
+}
+
 /** 把 ffprobe JSON 转成 LibraryMediaCodecs */
 export function parseFfprobeJson(raw: string): LibraryMediaCodecs | null {
   let data: FfprobeResult;
@@ -252,11 +278,44 @@ export function parseFfprobeJson(raw: string): LibraryMediaCodecs | null {
     return null;
   }
   const streams = Array.isArray(data.streams) ? data.streams : [];
-  const v = streams.find((s) => s.codec_type === 'video');
-  const a = streams.find((s) => s.codec_type === 'audio');
-  if (!v && !a) return null;
+  // 视频流：跳过封面图流（attached_pic 的 mjpeg/png 不算视频轨）
+  const findVideo = () =>
+    streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic);
+  let v = findVideo();
+  if (!v) v = streams.find((s) => s.codec_type === 'video');
+  const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+  const a = audioStreams[0];
+  const subStreams = streams.filter((s) => s.codec_type === 'subtitle');
+  if (!v && audioStreams.length === 0 && subStreams.length === 0) return null;
   const durRaw = data.format?.duration ?? v?.duration ?? undefined;
   const dur = durRaw !== undefined ? parseFloat(String(durRaw)) : NaN;
+
+  const audioTracks: LibraryAudioTrack[] = audioStreams.map((s, ordinal) => ({
+    index: typeof s.index === 'number' ? s.index : ordinal,
+    ordinal,
+    codec: s.codec_name?.toLowerCase(),
+    channels: typeof s.channels === 'number' && s.channels > 0 ? s.channels : undefined,
+    channelLayout: s.channel_layout || undefined,
+    sampleRate: Number(s.sample_rate) > 0 ? Number(s.sample_rate) : undefined,
+    bitrate: Number(s.bit_rate) > 0 ? Number(s.bit_rate) : undefined,
+    language: streamLanguage(s),
+    title: (s.tags?.title || s.tags?.TITLE || '').trim() || undefined,
+    isDefault: s.disposition?.default === 1,
+  }));
+
+  const subtitleTracks: LibraryEmbeddedSubtitle[] = subStreams.map((s, ordinal) => {
+    const codec = (s.codec_name || '').toLowerCase();
+    return {
+      index: typeof s.index === 'number' ? s.index : ordinal,
+      codec,
+      language: streamLanguage(s),
+      title: (s.tags?.title || s.tags?.TITLE || '').trim() || undefined,
+      isDefault: s.disposition?.default === 1,
+      isForced: s.disposition?.forced === 1,
+      bitmap: isBitmapSubtitleCodec(codec),
+    };
+  });
+
   const info: LibraryMediaCodecs = {
     vcodec: v?.codec_name?.toLowerCase(),
     profile: v?.profile,
@@ -266,6 +325,8 @@ export function parseFfprobeJson(raw: string): LibraryMediaCodecs | null {
     fps: parseFrameRate(v?.avg_frame_rate) ?? parseFrameRate(v?.r_frame_rate),
     width: v?.width,
     height: v?.height,
+    audioTracks,
+    subtitleTracks,
   };
   return info;
 }
@@ -410,7 +471,8 @@ function getTranscodeTimeoutMs(): number {
  * - `-force_key_frames` 不需要（单分片起始帧即 IDR）；
  * - `-muxdelay 0 -muxpreload 0 -output_ts_offset T`：让首帧 PTS 精确等于 T（实测 100.000000）；
  *   段与段首尾相接，hls.js / ExoPlayer 的时间轴与播放列表 EXTINF 一致；
- * - `-map 0:v:0 -map 0:a:0? -sn -dn`：只取第一路视频与（可选）第一路音频，丢弃字幕/数据轨。
+ * - `-map 0:v:0 -map 0:a:<audioOrdinal>? -sn -dn`：取第一路视频与**选中的音轨**
+ *   （audioOrdinal 缺省 0 即第一路音频），丢弃字幕/数据轨（字幕由字幕接口单独提供）。
  */
 export function buildTranscodeArgs(input: {
   absPath: string;
@@ -419,8 +481,14 @@ export function buildTranscodeArgs(input: {
   durationSeconds: number;
   profile: TranscodeProfile;
   hasAudio: boolean;
+  /** 选中的音频流序号（`-map 0:a:<audioOrdinal>`；缺省 0） */
+  audioOrdinal?: number;
 }): string[] {
   const { absPath, outFile, startSeconds, durationSeconds, profile, hasAudio } = input;
+  const audioOrdinal =
+    typeof input.audioOrdinal === 'number' && Number.isInteger(input.audioOrdinal) && input.audioOrdinal >= 0
+      ? input.audioOrdinal
+      : 0;
   const args: string[] = [
     '-hide_banner',
     '-nostdin',
@@ -431,7 +499,7 @@ export function buildTranscodeArgs(input: {
     '-i', absPath,
     '-map', '0:v:0',
   ];
-  if (hasAudio) args.push('-map', '0:a:0?');
+  if (hasAudio) args.push('-map', `0:a:${audioOrdinal}?`);
   args.push(
     '-sn',
     '-dn',
@@ -497,6 +565,7 @@ async function cleanupIdleFile(relPath: string): Promise<void> {
   }
   state.files.delete(relPath);
   if (f.idleTimer) clearTimeout(f.idleTimer);
+  // 整个文件目录（含各音轨子目录 a1/a2 与历史根目录分片）一并回收
   const dir = transcodeFileDir(relPath);
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   console.info(`[LibreTV] 转码缓存空闲回收：${relPath}`);
@@ -519,18 +588,25 @@ async function sweepCacheIfNeeded(): Promise<void> {
     const limitBytes = getTranscodeCacheGb() * 1024 ** 3;
     let total = 0;
     const files: Array<{ abs: string; size: number; mtimeMs: number; dirKey: string }> = [];
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      const sub = path.join(dir, ent.name);
-      const segs = await fsp.readdir(sub).catch(() => [] as string[]);
-      for (const s of segs) {
-        if (!/^seg_\d+\.ts$/.test(s)) continue;
-        const abs = path.join(sub, s);
+    // 遍历两级：<relHash>/seg_N.ts（第一路音轨）与 <relHash>/a<N>/seg_M.ts（其它音轨）
+    const collectDir = async (sub: string, dirKey: string) => {
+      const segs = await fsp.readdir(sub, { withFileTypes: true }).catch(() => []);
+      for (const ent of segs) {
+        const abs = path.join(sub, ent.name);
+        if (ent.isDirectory()) {
+          await collectDir(abs, dirKey);
+          continue;
+        }
+        if (!/^seg_\d+\.ts$/.test(ent.name)) continue;
         const st = await fsp.stat(abs).catch(() => null);
         if (!st?.isFile()) continue;
         total += st.size;
-        files.push({ abs, size: st.size, mtimeMs: st.mtimeMs, dirKey: ent.name });
+        files.push({ abs, size: st.size, mtimeMs: st.mtimeMs, dirKey });
       }
+    };
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      await collectDir(path.join(dir, ent.name), ent.name);
     }
     if (total <= limitBytes) return;
     files.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -555,16 +631,23 @@ async function sweepCacheIfNeeded(): Promise<void> {
 
 /**
  * 确保第 seg 个分片已生成（不存在则转码）。同一分片并发请求合并为一次转码。
+ * audioOrdinal：选中的音轨序号（缺省 0 = 第一路音频）；>0 时产物落在独立音轨子目录，
+ * 转码参数 `-map 0:a:<ordinal>` 只取该音轨。
  * 返回分片文件绝对路径；失败抛出带原因的错误。
  */
 export async function ensureTranscodeSegment(
   relPath: string,
-  seg: number
+  seg: number,
+  audioOrdinal = 0
 ): Promise<string> {
+  const audio =
+    typeof audioOrdinal === 'number' && Number.isInteger(audioOrdinal) && audioOrdinal >= 0
+      ? audioOrdinal
+      : 0;
   const cfg = getLibraryConfig();
   const absPath = resolveInsideRoot(cfg.root, relPath);
-  const outDir = transcodeFileDir(relPath);
-  const outFile = transcodeSegmentFile(relPath, seg);
+  const outDir = transcodeFileDir(relPath, undefined, audio);
+  const outFile = transcodeSegmentFile(relPath, seg, undefined, audio);
   touchFile(relPath);
 
   // 已有产物：直接复用（同时刷新 mtime 供磁盘清理按最久未访问淘汰）
@@ -578,7 +661,8 @@ export async function ensureTranscodeSegment(
   const state = getState();
   const f = state.files.get(relPath) ?? { lastAccessAt: Date.now(), inflight: new Map() };
   if (!state.files.has(relPath)) state.files.set(relPath, f);
-  const pending = f.inflight.get(seg);
+  const inflightKey = `${audio}:${seg}`;
+  const pending = f.inflight.get(inflightKey);
   if (pending) {
     await pending;
     // 等待期间可能已生成
@@ -597,10 +681,12 @@ export async function ensureTranscodeSegment(
     const segDur = transcodeSegmentDuration(fps, segSeconds);
     const count = transcodeSegmentCount(codecs.durationSeconds, fps, segSeconds);
     if (seg < 0 || seg >= count) throw new Error('分片号超出范围');
+    const audioCount = codecs.audioTracks?.length || (codecs.acodec ? 1 : 0);
+    if (audio > 0 && audio >= audioCount) throw new Error('音轨号超出范围');
     const start = transcodeSegmentStart(seg, fps, segSeconds);
     const dur = Math.min(segDur, Math.max(0.1, codecs.durationSeconds - start));
     const profile = pickTranscodeProfile(codecs);
-    const hasAudio = Boolean(codecs.acodec);
+    const hasAudio = audioCount > 0;
 
     await ensureDir(outDir);
     await acquireSlot();
@@ -613,6 +699,7 @@ export async function ensureTranscodeSegment(
         durationSeconds: dur,
         profile,
         hasAudio,
+        audioOrdinal: audio,
       });
       const res = await runProcess(ffmpegBin(), args, { timeoutMs: getTranscodeTimeoutMs() });
       const st = await fsp.stat(tmpFile).catch(() => null);
@@ -626,11 +713,11 @@ export async function ensureTranscodeSegment(
       await fsp.rename(tmpFile, outFile);
     } finally {
       releaseSlot();
-      f.inflight.delete(seg);
+      f.inflight.delete(inflightKey);
       touchFile(relPath);
     }
   })();
-  f.inflight.set(seg, task);
+  f.inflight.set(inflightKey, task);
   await task;
   void sweepCacheIfNeeded().catch(() => {});
   return outFile;
@@ -668,27 +755,44 @@ export interface TranscodeStatus {
   files: Array<{ path: string; segments: number; lastAccessAt: number }>;
 }
 
+/** 统计某文件转码目录下的分片总数（含各音轨子目录 a1/a2） */
+async function countSegmentsRecursive(dir: string): Promise<number> {
+  let count = 0;
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const ent of entries) {
+    if (ent.isDirectory()) {
+      count += await countSegmentsRecursive(path.join(dir, ent.name));
+    } else if (/^seg_\d+\.ts$/.test(ent.name)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export async function getTranscodeStatus(): Promise<TranscodeStatus> {
   const state = getState();
   const files: TranscodeStatus['files'] = [];
   for (const [relPath, f] of state.files) {
     const dir = transcodeFileDir(relPath);
-    const segs = await fsp.readdir(dir).catch(() => [] as string[]);
-    const count = segs.filter((s) => /^seg_\d+\.ts$/.test(s)).length;
+    const count = await countSegmentsRecursive(dir);
     files.push({ path: relPath, segments: count, lastAccessAt: f.lastAccessAt });
   }
-  // 缓存总占用（只统计 transcode 目录）
-  let cacheBytes = 0;
-  const root = transcodeCacheDir();
-  const dirs = await fsp.readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const d of dirs) {
-    if (!d.isDirectory()) continue;
-    const names = await fsp.readdir(path.join(root, d.name)).catch(() => [] as string[]);
-    for (const n of names) {
-      const st = await fsp.stat(path.join(root, d.name, n)).catch(() => null);
-      if (st?.isFile()) cacheBytes += st.size;
+  // 缓存总占用（只统计 transcode 目录，含各音轨子目录 a1/a2）
+  const sizeRecursive = async (dir: string): Promise<number> => {
+    let total = 0;
+    const items = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const item of items) {
+      const abs = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        total += await sizeRecursive(abs);
+      } else if (item.isFile()) {
+        const st = await fsp.stat(abs).catch(() => null);
+        if (st?.isFile()) total += st.size;
+      }
     }
-  }
+    return total;
+  };
+  const cacheBytes = await sizeRecursive(transcodeCacheDir());
   return {
     concurrency: getTranscodeConcurrency(),
     running: state.running,
@@ -709,6 +813,7 @@ export async function buildSignedPlaylistForPath(input: {
   exp: string | number;
   sig: string;
   segmentSeconds?: number;
+  audioOrdinal?: number;
 }): Promise<string | null> {
   const codecs = await probeLibraryMedia(input.relPath);
   if (!codecs?.durationSeconds || codecs.durationSeconds <= 0) return null;
@@ -720,6 +825,7 @@ export async function buildSignedPlaylistForPath(input: {
     exp: input.exp,
     sig: input.sig,
     segmentSeconds: input.segmentSeconds,
+    audioOrdinal: input.audioOrdinal,
   });
 }
 

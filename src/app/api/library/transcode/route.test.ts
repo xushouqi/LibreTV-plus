@@ -72,7 +72,7 @@ describe('GET /api/library/transcode', () => {
     expect(res.headers.get('content-type')).toBe('video/mp2t');
     expect(res.headers.get('content-length')).toBe(String('TSSEGMENT'.length));
     expect(await res.text()).toBe('TSSEGMENT');
-    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0);
+    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0, 0);
   });
 
   it('HEAD 只返回头部不触发读取 body', async () => {
@@ -103,5 +103,23 @@ describe('GET /api/library/transcode', () => {
     const sig = signLibraryFile('movies/x/evil.txt', exp);
     const bad = url(`?path=${encodeURIComponent('movies/x/evil.txt')}&seg=0&exp=${exp}&sig=${sig}`);
     expect((await GET(new Request(bad))).status).toBe(404);
+  });
+
+  it('audio 参数：合法时透传给 ensureTranscodeSegment；非法 → 400；缺省为 0', async () => {
+    const { signLibraryFile } = await import('@/lib/library-sign');
+    const exp = Date.now() + 600_000;
+    const sig = signLibraryFile(MKV_REL, exp);
+    const base = `?path=${encodeURIComponent(MKV_REL)}&seg=0&exp=${exp}&sig=${sig}`;
+
+    vi.mocked(ensureTranscodeSegment).mockClear();
+    expect((await GET(new Request(url(`${base}&audio=2`)))).status).toBe(200);
+    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0, 2);
+
+    vi.mocked(ensureTranscodeSegment).mockClear();
+    expect((await GET(new Request(url(base)))).status).toBe(200);
+    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0, 0);
+
+    expect((await GET(new Request(url(`${base}&audio=abc`)))).status).toBe(400);
+    expect((await GET(new Request(url(`${base}&audio=-1`)))).status).toBe(400);
   });
 });

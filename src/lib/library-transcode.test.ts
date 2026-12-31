@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  audioOrdinalFromUrl,
   buildTranscodePlaylist,
   clampSegmentSeconds,
   isDirectContainerExt,
@@ -10,6 +11,7 @@ import {
   libraryTranscodePlaylistUrl,
   libraryTranscodeSegmentUrl,
   parseLibraryPlaybackPath,
+  parseTranscodeAudioParam,
   parseTranscodeSegment,
   pickTranscodeProfile,
   transcodeSegmentCount,
@@ -263,3 +265,183 @@ describe('parseTranscodeSegment', () => {
     expect(parseTranscodeSegment(undefined)).toBeNull();
   });
 });
+
+describe('音轨选择（audio 参数）', () => {
+  it('parseTranscodeAudioParam 只接受非负整数，缺省返回 null', () => {
+    expect(parseTranscodeAudioParam('0')).toBe(0);
+    expect(parseTranscodeAudioParam('2')).toBe(2);
+    expect(parseTranscodeAudioParam(' 1 ')).toBe(1);
+    expect(parseTranscodeAudioParam('-1')).toBeNull();
+    expect(parseTranscodeAudioParam('1.5')).toBeNull();
+    expect(parseTranscodeAudioParam('abc')).toBeNull();
+    expect(parseTranscodeAudioParam('')).toBeNull();
+    expect(parseTranscodeAudioParam(null)).toBeNull();
+    expect(parseTranscodeAudioParam(undefined)).toBeNull();
+  });
+
+  it('分片地址：audio=0 不写 audio 参数，audio>0 才写', () => {
+    const u0 = libraryTranscodeSegmentUrl('movies/a.mkv', 0, 1700000000000, 'sig', 0);
+    expect(u0).not.toContain('audio=');
+    const u1 = libraryTranscodeSegmentUrl('movies/a.mkv', 3, 1700000000000, 'sig', 2);
+    expect(u1).toContain('audio=2');
+    expect(audioOrdinalFromUrl(u1)).toBe(2);
+    expect(audioOrdinalFromUrl(u0)).toBe(0);
+    expect(audioOrdinalFromUrl('')).toBe(0);
+    expect(audioOrdinalFromUrl(null)).toBe(0);
+  });
+
+  it('播放列表地址：audioOrdinal > 0 才带 audio 参数', () => {
+    const url0 = libraryTranscodePlaylistUrl('movies/a.mkv', 1700000000000, 'sig');
+    expect(url0).not.toContain('audio=');
+    expect(audioOrdinalFromUrl(url0)).toBe(0);
+    const url2 = libraryTranscodePlaylistUrl('movies/a.mkv', 1700000000000, 'sig', 2);
+    expect(url2).toContain('audio=2');
+    expect(audioOrdinalFromUrl(url2)).toBe(2);
+  });
+
+  it('buildTranscodePlaylist 带 audioOrdinal 时每个分片 URL 都带 audio 参数', () => {
+    const m3u8 = buildTranscodePlaylist({
+      relPath: 'movies/某片.mkv',
+      durationSeconds: 12,
+      fps: 30,
+      exp: 1700000000000,
+      sig: 'sigabc',
+      segmentSeconds: 4,
+      audioOrdinal: 1,
+    });
+    expect(m3u8).toBeTruthy();
+    const segLines = m3u8!.split('\n').filter((l) => l.startsWith('/api/library/transcode?'));
+    expect(segLines).toHaveLength(3);
+    for (const line of segLines) expect(line).toContain('audio=1');
+
+    // 缺省 audioOrdinal 不带 audio 参数
+    const m3u8Default = buildTranscodePlaylist({
+      relPath: 'movies/某片.mkv',
+      durationSeconds: 12,
+      fps: 30,
+      exp: 1,
+      sig: 'x',
+    });
+    expect(m3u8Default).not.toContain('audio=');
+  });
+});
+
+describe('ffprobe 多音轨/字幕流解析（service）', () => {
+  it('解析音轨清单与内嵌字幕流（跳过封面图流），位图字幕标记 bitmap', async () => {
+    const { parseFfprobeJson } = await import('./library-transcode-service');
+    const raw = JSON.stringify({
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'hevc', profile: 'Main 10', pix_fmt: 'yuv420p10le', width: 1920, height: 1080, avg_frame_rate: '24000/1001' },
+        { index: 1, codec_type: 'video', codec_name: 'mjpeg', disposition: { attached_pic: 1 } },
+        { index: 2, codec_type: 'audio', codec_name: 'ac3', channels: 6, channel_layout: '5.1(side)', sample_rate: '48000', bit_rate: '384000', disposition: { default: 1 }, tags: { language: 'chi', title: '国语配音' } },
+        { index: 3, codec_type: 'audio', codec_name: 'aac', channels: 2, channel_layout: 'stereo', tags: { language: 'eng' } },
+        { index: 4, codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'chi', title: '简体' }, disposition: { default: 1 } },
+        { index: 5, codec_type: 'subtitle', codec_name: 'ass', tags: { language: 'eng' }, disposition: { forced: 1 } },
+        { index: 6, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle', tags: { language: 'jpn' } },
+      ],
+      format: { duration: '7200.5' },
+    });
+    const info = parseFfprobeJson(raw)!;
+    expect(info).toBeTruthy();
+    expect(info.vcodec).toBe('hevc');
+    expect(info.width).toBe(1920);
+    expect(info.height).toBe(1080);
+    expect(info.pixFmt).toBe('yuv420p10le');
+    expect(info.acodec).toBe('ac3');
+    expect(info.durationSeconds).toBeCloseTo(7200.5, 3);
+    expect(info.fps).toBeCloseTo(24000 / 1001, 3);
+
+    expect(info.audioTracks).toHaveLength(2);
+    expect(info.audioTracks![0]).toMatchObject({
+      index: 2,
+      ordinal: 0,
+      codec: 'ac3',
+      channels: 6,
+      channelLayout: '5.1(side)',
+      sampleRate: 48000,
+      bitrate: 384000,
+      language: 'chi',
+      title: '国语配音',
+      isDefault: true,
+    });
+    expect(info.audioTracks![1]).toMatchObject({ index: 3, ordinal: 1, codec: 'aac', channels: 2, language: 'eng' });
+    expect(info.audioTracks![1].isDefault).toBe(false);
+
+    expect(info.subtitleTracks).toHaveLength(3);
+    expect(info.subtitleTracks![0]).toMatchObject({ index: 4, codec: 'subrip', language: 'chi', title: '简体', isDefault: true, isForced: false, bitmap: false });
+    expect(info.subtitleTracks![1]).toMatchObject({ index: 5, codec: 'ass', language: 'eng', isDefault: false, isForced: true, bitmap: false });
+    expect(info.subtitleTracks![2]).toMatchObject({ index: 6, codec: 'hdmv_pgs_subtitle', language: 'jpn', bitmap: true });
+  });
+
+  it('只有字幕流没有音频也算有效探测；und 语言丢弃', async () => {
+    const { parseFfprobeJson } = await import('./library-transcode-service');
+    const raw = JSON.stringify({
+      streams: [
+        { index: 0, codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p', width: 1280, height: 720 },
+        { index: 1, codec_type: 'audio', codec_name: 'aac', channels: 2, tags: { language: 'und' } },
+        { index: 2, codec_type: 'subtitle', codec_name: 'mov_text', tags: { language: 'und' } },
+      ],
+      format: { duration: '120' },
+    });
+    const info = parseFfprobeJson(raw)!;
+    expect(info.acodec).toBe('aac');
+    expect(info.audioTracks).toHaveLength(1);
+    expect(info.audioTracks![0].language).toBeUndefined();
+    expect(info.subtitleTracks).toHaveLength(1);
+    expect(info.subtitleTracks![0].language).toBeUndefined();
+    // 非 JSON 返回 null
+    expect(parseFfprobeJson('not json')).toBeNull();
+    expect(parseFfprobeJson('{}')).toBeNull();
+  });
+});
+
+describe('buildTranscodeArgs 音轨映射', () => {
+  const base = {
+    absPath: '/media/movies/a.mkv',
+    outFile: '/tmp/seg_0.ts.tmp',
+    startSeconds: 100,
+    durationSeconds: 4.004,
+    profile: { preset: 'superfast' as const, maxHeight: 1080, crf: 24 },
+    hasAudio: true,
+  };
+
+  it('默认取第一路音频：-map 0:a:0?', async () => {
+    const { buildTranscodeArgs } = await import('./library-transcode-service');
+    const args = buildTranscodeArgs(base);
+    expect(args).toContain('0:a:0?');
+    expect(args.join(' ')).toContain('-map 0:v:0 -map 0:a:0?');
+    expect(args).toContain('-sn');
+    expect(args).toContain('-dn');
+    expect(args).not.toContain('-an'); // 有音轨时不应有 -an
+  });
+
+  it('按音轨序号选择音频流：audioOrdinal=2 → -map 0:a:2?', async () => {
+    const { buildTranscodeArgs } = await import('./library-transcode-service');
+    const args = buildTranscodeArgs({ ...base, audioOrdinal: 2 });
+    expect(args).toContain('0:a:2?');
+    expect(args.filter((a) => a === '-map')).toHaveLength(2);
+  });
+
+  it('非法 audioOrdinal 回退 0；无音轨时 -an 且不映射音频', async () => {
+    const { buildTranscodeArgs } = await import('./library-transcode-service');
+    expect(buildTranscodeArgs({ ...base, audioOrdinal: -3 })).toContain('0:a:0?');
+    const noAudio = buildTranscodeArgs({ ...base, hasAudio: false, audioOrdinal: 2 });
+    expect(noAudio).toContain('-an');
+    expect(noAudio.filter((a) => a === '-map')).toHaveLength(1);
+  });
+
+  it('缓存路径按音轨分目录：0 在根下，>0 在 a<N> 子目录', async () => {
+    const { transcodeCacheKey, transcodeSegmentFile, transcodeFileDir } = await import('./library-transcode-service');
+    const rel = 'movies/某片.mkv';
+    const key = transcodeCacheKey(rel);
+    expect(transcodeFileDir(rel)).toContain(key);
+    expect(transcodeFileDir(rel)).not.toContain(`a1`);
+    expect(transcodeFileDir(rel, undefined, 1)).toContain(`${key}`);
+    expect(transcodeFileDir(rel, undefined, 1)).toContain('a1');
+    expect(transcodeSegmentFile(rel, 3)).toContain('seg_3.ts');
+    expect(transcodeSegmentFile(rel, 3)).not.toContain('a1');
+    expect(transcodeSegmentFile(rel, 3, undefined, 2)).toContain('a2');
+    expect(transcodeSegmentFile(rel, 3, undefined, 2)).toMatch(/a2[\\/]+seg_3\.ts$/);
+  });
+});
+

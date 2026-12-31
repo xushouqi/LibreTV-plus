@@ -106,6 +106,38 @@ describe('GET /api/library/transcode.m3u8', () => {
     const res = await GET(new Request(`http://localhost${libraryTranscodePlaylistUrl(MKV_REL, exp, sig)}`));
     expect(res.status).toBe(500);
   });
+
+  it('audio 参数：合法则分片 URL 带 audio；越界 404；非法 400', async () => {
+    const { libraryTranscodePlaylistUrl } = await import('@/lib/library-transcode');
+    const { signLibraryFile } = await import('@/lib/library-sign');
+    const exp = Date.now() + 600_000;
+    const sig = signLibraryFile(MKV_REL, exp);
+
+    // 两条音轨：audio=1 合法
+    vi.mocked(probeLibraryMedia).mockResolvedValue({
+      vcodec: 'hevc',
+      acodec: 'ac3',
+      durationSeconds: 12,
+      fps: 30,
+      audioTracks: [
+        { index: 1, ordinal: 0, codec: 'ac3' },
+        { index: 2, ordinal: 1, codec: 'aac' },
+      ],
+    });
+    const ok = await GET(new Request(`http://localhost${libraryTranscodePlaylistUrl(MKV_REL, exp, sig, 1)}`));
+    expect(ok.status).toBe(200);
+    const text = await ok.text();
+    const segLines = text.split('\n').filter((l) => l.startsWith('/api/library/transcode?'));
+    expect(segLines).toHaveLength(3);
+    for (const line of segLines) expect(line).toContain('audio=1');
+
+    // 越界音轨号 → 404
+    const oob = await GET(new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&audio=5`));
+    expect(oob.status).toBe(404);
+    // 非法 audio 参数 → 400
+    const bad = await GET(new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&audio=abc`));
+    expect(bad.status).toBe(400);
+  });
 });
 
 describe('HEAD /api/library/transcode.m3u8', () => {

@@ -63,6 +63,56 @@ export function isLibraryVideoFileName(name: string): boolean {
   return LIBRARY_VIDEO_EXTS.includes(lower.slice(i + 1));
 }
 
+/**
+ * 外挂字幕（文本类）扩展名：srt / ass / ssa / vtt。
+ * 图形字幕（.sub/.idx 的 VobSub、.sup 的 PGS）需要 OCR 才能转文本，暂不列入。
+ */
+export const LIBRARY_SUBTITLE_EXTS: readonly string[] = ['srt', 'ass', 'ssa', 'vtt'];
+
+/** 判断文件名是否是文本类外挂字幕（按扩展名白名单） */
+export function isLibrarySubtitleFileName(name: string): boolean {
+  const lower = (name || '').toLowerCase();
+  const i = lower.lastIndexOf('.');
+  if (i < 0) return false;
+  return LIBRARY_SUBTITLE_EXTS.includes(lower.slice(i + 1));
+}
+
+/**
+ * 判断文件名是否是给定视频的「同基名外挂字幕」：
+ * `<视频基名>.srt` / `<视频基名>.chs.srt` / `<视频基名>.en.forced.vtt` 等。
+ * 要求字幕扩展名属于 LIBRARY_SUBTITLE_EXTS，且剩余部分以 `.` 开头
+ * （避免把 `<基名> 2.srt` / `<基名>x.srt` 这类无关文件当成它的字幕）。
+ */
+export function isSidecarSubtitleFileName(name: string, videoStem: string): boolean {
+  const lower = (name || '').toLowerCase();
+  const stem = (videoStem || '').toLowerCase();
+  if (!stem || !lower.startsWith(`${stem}.`)) return false;
+  return isLibrarySubtitleFileName(lower);
+}
+
+/**
+ * 判断字幕文件的相对路径是否是给定视频文件相对路径的外挂字幕：
+ * 必须同目录、同基名、扩展名在白名单内，且两条路径都通过媒体目录校验。
+ * 用于 `/api/library/subtitle` 的 track 校验（防止任意文件读取）。
+ */
+export function isSidecarSubtitleForVideo(subtitleRelPath: string, videoRelPath: string): boolean {
+  if (!subtitleRelPath || !videoRelPath) return false;
+  if (subtitleRelPath.includes('\0') || subtitleRelPath.includes('\\') || subtitleRelPath.startsWith('/')) {
+    return false;
+  }
+  if (!isLibraryMediaPath(videoRelPath)) return false;
+  const subSegs = subtitleRelPath.split('/');
+  const vidSegs = videoRelPath.split('/');
+  if (subSegs.length !== vidSegs.length) return false;
+  if (!isValidSegments(subSegs)) return false;
+  for (let i = 0; i < vidSegs.length - 1; i += 1) {
+    if (subSegs[i] !== vidSegs[i]) return false;
+  }
+  const subFile = subSegs[subSegs.length - 1];
+  const vidFile = vidSegs[vidSegs.length - 1];
+  return isSidecarSubtitleFileName(subFile, videoStemOf(vidFile));
+}
+
 /** 统一整理请求里的相对路径（trim、解码、反斜杠转正斜杠、去前导斜杠）；非法返回 null */
 export function normalizeLibraryRelPath(raw: string | null | undefined): string | null {
   if (!raw) return null;

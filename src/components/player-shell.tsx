@@ -15,7 +15,21 @@ import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar
 import { loadCacheSettings } from '@/lib/video-cache';
 import { formatTime } from '@/lib/utils';
 import { isDirectMediaUrl, isLibraryFileUrl } from '@/lib/library-match';
-import { isLibraryTranscodeUrl } from '@/lib/library-transcode';
+import { audioOrdinalFromUrl, isLibraryTranscodeUrl } from '@/lib/library-transcode';
+import type { LibraryAudioTrackItem, LibrarySubtitleTrackItem } from '@/lib/library-tracks';
+import {
+  SUBTITLE_OFF_VALUE,
+  buildAudioChoices,
+  buildLibrarySubtitleUrl,
+  buildLibraryTracksUrl,
+  buildSubtitleChoices,
+  clampSubtitleOffset,
+  escapeSettingHtml,
+  extractLibrarySignParams,
+  resolveAudioOrdinal,
+  resolveSubtitleId,
+  withAudioOrdinalInUrl,
+} from '@/lib/library-track-client';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import {
   findActiveSegment,
@@ -35,6 +49,11 @@ import {
 
 /** 片段时间统一保留 1 位小数：与面板展示保持一致，避免浮点尾巴 */
 const round1 = (v: number) => Math.round(v * 10) / 10;
+
+/** 媒体库轨道设置项名称（ArtPlayer setting 面板） */
+const LIBRARY_AUDIO_SETTING = 'library-audio';
+const LIBRARY_SUBTITLE_SETTING = 'library-subtitle';
+const LIBRARY_SUBTITLE_OFFSET_SETTING = 'library-subtitle-offset';
 
 /**
  * 播放器外壳：ArtPlayer + hls.js（旧版 player.js 的 React 化）。
@@ -194,6 +213,23 @@ export function PlayerShell({
   const recoveryRef = useRef<PlaybackRecovery | null>(null);
   // 自然播完标记，卸载时不回写进度（避免覆盖「已看完」记录）
   const endedRef = useRef(false);
+  // —— 媒体库音轨 / 字幕状态 ——
+  // 切音轨后（重建播放链路）需要恢复到的位置与播放状态：由 restoreAndStart 消费一次
+  const switchSeekRef = useRef<{ time: number; play: boolean } | null>(null);
+  // 当前选中的音轨序号（audio 参数值）与字幕 id（空串 = 关闭）
+  const audioOrdinalRef = useRef(0);
+  const subtitleIdRef = useRef('');
+  const subtitleOffsetRef = useRef(0);
+  // 当前播放地址对应的轨道清单（非媒体库地址 / 拉取失败时为 null）
+  const libraryTracksRef = useRef<{
+    relPath: string;
+    exp: string | null;
+    sig: string | null;
+    audio: LibraryAudioTrackItem[];
+    subtitles: LibrarySubtitleTrackItem[];
+  } | null>(null);
+  // 清单请求序号：换集/切地址时丢弃过期响应
+  const tracksRequestSeqRef = useRef(0);
   // 跳过片段：每集已处理的片段（按 type:start 去重），换集时重置（见 loadEpisode）
   const handledSegmentsRef = useRef<Set<string>>(new Set());
   // 被「撤销」过的片段：本集不再自动跳（否则撤回到片段内会被立刻再跳走），但仍保留提示按钮
@@ -393,6 +429,24 @@ export function PlayerShell({
 
       restoreInFlight = true;
       try {
+        // 切换音轨（重建 HLS 链路）：不走「按记录恢复」，改为接续切换瞬间的位置与播放状态
+        const pendingSwitch = switchSeekRef.current;
+        if (pendingSwitch) {
+          switchSeekRef.current = null;
+          const switchDuration = artRef.current?.duration || video.duration || duration;
+          let target = pendingSwitch.time;
+          if (Number.isFinite(switchDuration) && switchDuration > 2) {
+            target = Math.min(target, Math.max(0, switchDuration - 1));
+          }
+          if (target > 0 && artRef.current) artRef.current.currentTime = target;
+          restoredRef.current = true;
+          restoreCleanupRef.current?.();
+          restoreCleanupRef.current = null;
+          ensurePrefetch(mediaUrl, target);
+          if (pendingSwitch.play) video.play().catch(() => {});
+          else video.pause();
+          return;
+        }
         const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         let prefetchAnchor = video.currentTime;
@@ -513,6 +567,22 @@ export function PlayerShell({
       const duration = artRef.current?.duration || video.duration || 0;
       if (!Number.isFinite(duration) || duration <= 0) return;
       try {
+        const pendingSwitch = switchSeekRef.current;
+        if (pendingSwitch) {
+          switchSeekRef.current = null;
+          const switchDuration = artRef.current?.duration || video.duration || duration;
+          let target = pendingSwitch.time;
+          if (Number.isFinite(switchDuration) && switchDuration > 2) {
+            target = Math.min(target, Math.max(0, switchDuration - 1));
+          }
+          if (target > 0 && artRef.current) artRef.current.currentTime = target;
+          restoredRef.current = true;
+          restoreCleanupRef.current?.();
+          restoreCleanupRef.current = null;
+          if (pendingSwitch.play) video.play().catch(() => {});
+          else video.pause();
+          return;
+        }
         const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         if (saved > 10 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
@@ -555,9 +625,312 @@ export function PlayerShell({
     else setupHls(video, mediaUrl, true);
   };
 
+  // —— 媒体库：音轨 / 字幕 / 字幕偏移 ——
+  // 说明：两端统一由服务端输出 WebVTT（外挂字幕直接读文件转换，内嵌字幕用 ffmpeg 提取），
+  // 音轨切换则切换到「带 audio 参数的转码 HLS 播放列表」，由服务端按音轨转码。
+  /** 空的 WebVTT data 地址：用于「关闭字幕」——subtitle.switch 空 URL 不会清掉已有 cues */
+  const EMPTY_SUBTITLE_VTT_URL = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgo=';
+  const LIBRARY_AUDIO_ICON =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>';
+  const LIBRARY_SUBTITLE_ICON =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zM4 12h4v2H4v-2zm10 6H4v-2h10v2zm6 0h-4v-2h4v2zm0-4H10v-2h10v2z"/></svg>';
+
+  /** 清空当前字幕显示与 cues（用空 WebVTT 替换轨道，避免残留 last cues） */
+  const clearSubtitle = () => {
+    const art = artRef.current;
+    if (!art) return;
+    try {
+      const res = art.subtitle?.switch?.(EMPTY_SUBTITLE_VTT_URL, { type: 'vtt' });
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (art.template?.$subtitle) art.template.$subtitle.innerHTML = '';
+    } catch {
+      /* 忽略 */
+    }
+  };
+
+  /** 重绘设置面板里的媒体库三项（音轨 / 字幕 / 字幕偏移）：没有对应轨道则移除 */
+  const syncLibrarySettingsUi = () => {
+    const art = artRef.current;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const setting = (art as any)?.setting;
+    if (!art || !setting) return;
+    const lib = libraryTracksRef.current;
+    const audio = lib?.audio ?? [];
+    const subtitles = lib?.subtitles ?? [];
+
+    // 1) 音轨：多于 1 条才显示
+    if (audio.length > 1) {
+      const selected = audio.find((t) => t.ordinal === audioOrdinalRef.current);
+      const choices = buildAudioChoices(audio, audioOrdinalRef.current).map((c) => ({
+        value: c.value,
+        html: escapeSettingHtml(c.html),
+        default: c.default,
+      }));
+      setting.update({
+        name: LIBRARY_AUDIO_SETTING,
+        html: '音轨',
+        icon: LIBRARY_AUDIO_ICON,
+        tooltip: escapeSettingHtml(selected?.label || ''),
+        selector: choices,
+        onSelect: (item: { value: string; html: string }) => {
+          const ordinal = parseInt(String(item.value), 10);
+          applyAudioOrdinal(Number.isFinite(ordinal) ? ordinal : 0);
+          return escapeSettingHtml(item.html);
+        },
+      });
+    } else if (setting.find(LIBRARY_AUDIO_SETTING)) {
+      setting.remove(LIBRARY_AUDIO_SETTING);
+    }
+
+    // 2) 字幕：有外挂或内嵌字幕才显示（首项恒为「关闭字幕」）
+    if (subtitles.length > 0) {
+      // 不可用的位图字幕改成 button 项（onClick）：点击只提示、不触发 ArtPlayer 的 check 高亮
+      const subChoices = buildSubtitleChoices(subtitles, subtitleIdRef.current).map((c) =>
+        c.disabled
+          ? {
+              value: c.value,
+              html: escapeSettingHtml(c.html),
+              icon: LIBRARY_SUBTITLE_ICON,
+              onClick: () => {
+                showHint('该字幕是图片字幕，暂不支持');
+                return escapeSettingHtml(c.html);
+              },
+            }
+          : {
+              value: c.value,
+              html: escapeSettingHtml(c.html),
+              default: c.default,
+            }
+      );
+      const selectedLabel = subtitleIdRef.current
+        ? subtitles.find((s) => s.id === subtitleIdRef.current)?.label
+        : '';
+      setting.update({
+        name: LIBRARY_SUBTITLE_SETTING,
+        html: '字幕',
+        icon: LIBRARY_SUBTITLE_ICON,
+        tooltip: escapeSettingHtml(selectedLabel || '关闭字幕'),
+        selector: subChoices,
+        onSelect: (item: { value: string; html: string }) => {
+          const raw = typeof item.value === 'string' ? item.value : '';
+          if (raw === SUBTITLE_OFF_VALUE || !raw) {
+            subtitleIdRef.current = '';
+            clearSubtitle();
+            syncLibrarySettingsUi();
+            return '关闭字幕';
+          }
+          void applySubtitle(raw);
+          return escapeSettingHtml(item.html);
+        },
+      });
+    } else if (setting.find(LIBRARY_SUBTITLE_SETTING)) {
+      setting.remove(LIBRARY_SUBTITLE_SETTING);
+    }
+
+    // 3) 字幕偏移（秒，-10..10，步进 0.1）：仅在存在字幕时显示
+    if (subtitles.length > 0) {
+      setting.update({
+        name: LIBRARY_SUBTITLE_OFFSET_SETTING,
+        html: '字幕偏移',
+        icon: LIBRARY_SUBTITLE_ICON,
+        tooltip: `${subtitleOffsetRef.current}s`,
+        range: [subtitleOffsetRef.current, -10, 10, 0.1],
+        onChange: (item: { range: number[] }) => {
+          const v = clampSubtitleOffset(Number(item.range[0]));
+          applySubtitleOffset(v);
+          return `${v}s`;
+        },
+      });
+    } else if (setting.find(LIBRARY_SUBTITLE_OFFSET_SETTING)) {
+      setting.remove(LIBRARY_SUBTITLE_OFFSET_SETTING);
+    }
+  };
+
+  /** 应用字幕偏移（无选中字幕时仅记忆数值，待选中字幕后生效） */
+  const applySubtitleOffset = (value: number) => {
+    const art = artRef.current;
+    const v = clampSubtitleOffset(value);
+    subtitleOffsetRef.current = v;
+    if (!art || !subtitleIdRef.current) return;
+    try {
+      art.subtitleOffset = v;
+    } catch {
+      /* 无 cues 时 ArtPlayer 内部直接忽略 */
+    }
+  };
+
+  /**
+   * 切换字幕：先自行 fetch 校验响应状态（服务端 415/404/504 会返回中文 JSON 错误），
+   * 再交给 art.subtitle.switch 用 blob 渲染（无扩展名的接口地址必须显式传 type:'vtt'，
+   * 否则 ArtPlayer 按扩展名猜类型会失败）。
+   */
+  const applySubtitle = async (subId: string) => {
+    const art = artRef.current;
+    const lib = libraryTracksRef.current;
+    if (!art || !lib) return;
+    const id = resolveSubtitleId(lib.subtitles, subId);
+    subtitleIdRef.current = id;
+    if (!id) {
+      clearSubtitle();
+      syncLibrarySettingsUi();
+      return;
+    }
+    const item = lib.subtitles.find((s) => s.id === id);
+    const label = item?.label || '字幕';
+    showHint(`字幕加载中：${label}`);
+    const url = buildLibrarySubtitleUrl(lib.relPath, id, lib.exp, lib.sig);
+    let tempBlobUrl = '';
+    try {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) {
+        let reason = `HTTP ${res.status}`;
+        try {
+          const data = (await res.json()) as { error?: string };
+          if (data?.error) reason = data.error;
+        } catch {
+          /* 非 JSON 响应 */
+        }
+        throw new Error(reason);
+      }
+      const vtt = await res.text();
+      // 过期请求：期间已换集/选了别的字幕
+      if (subtitleIdRef.current !== id) return;
+      tempBlobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+      await art.subtitle.switch(tempBlobUrl, { type: 'vtt', name: label });
+      // 新字幕轨 cues 偏移归零：恢复用户设置的偏移量（等 cues 就绪后再生效，见 subtitleLoad）
+      if (subtitleOffsetRef.current) applySubtitleOffset(subtitleOffsetRef.current);
+      showHint(`已切换字幕：${label}`);
+    } catch (err) {
+      if (subtitleIdRef.current === id) {
+        subtitleIdRef.current = '';
+        clearSubtitle();
+      }
+      showHint(`字幕加载失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      if (tempBlobUrl) {
+        try {
+          URL.revokeObjectURL(tempBlobUrl);
+        } catch {
+          /* 忽略 */
+        }
+      }
+      syncLibrarySettingsUi();
+    }
+  };
+
+  /**
+   * 切换音轨：切到该音轨对应的转码播放列表（清单里的 playbackUrl，或沿用当前地址改 audio 参数），
+   * 重建播放链路并接续当前播放位置与播放/暂停状态（仅转码 HLS 地址可切音轨）。
+   */
+  const applyAudioOrdinal = (ordinal: number) => {
+    const art = artRef.current;
+    const lib = libraryTracksRef.current;
+    if (!art || !lib) return;
+    const target = resolveAudioOrdinal(lib.audio, ordinal);
+    const current = currentMediaUrlRef.current || '';
+    const currentOrdinal = audioOrdinalFromUrl(current);
+    if (target === currentOrdinal) {
+      audioOrdinalRef.current = target;
+      syncLibrarySettingsUi();
+      return;
+    }
+    const item = lib.audio.find((t) => t.ordinal === target);
+    const nextUrl = item?.playbackUrl || withAudioOrdinalInUrl(current, target);
+    if (!nextUrl) {
+      showHint('当前播放地址不支持切换音轨');
+      syncLibrarySettingsUi();
+      return;
+    }
+    // 新地址若自带签名（直连播放切换音轨时会落到转码地址）：改用这份签名供字幕后端复用
+    const nextSign = extractLibrarySignParams(nextUrl);
+    if (nextSign?.exp && nextSign?.sig) {
+      lib.exp = nextSign.exp;
+      lib.sig = nextSign.sig;
+    }
+    const time = typeof art.currentTime === 'number' && Number.isFinite(art.currentTime) ? art.currentTime : 0;
+    const play = !(art.video?.paused ?? true);
+    audioOrdinalRef.current = target;
+    switchSeekRef.current = { time, play };
+    restoredRef.current = false;
+    recoveryRef.current = new PlaybackRecovery();
+    endedRef.current = false;
+    setupMedia(art.video, nextUrl);
+    syncLibrarySettingsUi();
+    showHint(`已切换音轨：${item?.label || `音轨 ${target + 1}`}`);
+  };
+
+  /** 换集/切到非媒体库地址时重置音轨与字幕选择 */
+  const resetLibraryTrackState = () => {
+    tracksRequestSeqRef.current += 1;
+    libraryTracksRef.current = null;
+    const hadSubtitle = Boolean(subtitleIdRef.current);
+    audioOrdinalRef.current = 0;
+    subtitleIdRef.current = '';
+    subtitleOffsetRef.current = 0;
+    if (hadSubtitle) clearSubtitle();
+    syncLibrarySettingsUi();
+  };
+
+  /**
+   * 拉取当前媒体库播放地址的音轨/字幕清单并刷新设置面板。
+   * 非媒体库地址（源站 / 代理）会清空媒体库设置项。
+   */
+  const refreshLibraryTracks = async (mediaUrl: string) => {
+    const seq = ++tracksRequestSeqRef.current;
+    const signInfo = extractLibrarySignParams(mediaUrl);
+    const tracksUrl = buildLibraryTracksUrl(mediaUrl);
+    if (!signInfo || !tracksUrl) {
+      libraryTracksRef.current = null;
+      const hadSubtitle = Boolean(subtitleIdRef.current);
+      audioOrdinalRef.current = 0;
+      subtitleIdRef.current = '';
+      subtitleOffsetRef.current = 0;
+      if (hadSubtitle) clearSubtitle();
+      syncLibrarySettingsUi();
+      return;
+    }
+    try {
+      const res = await fetch(tracksUrl, { credentials: 'same-origin' });
+      if (seq !== tracksRequestSeqRef.current) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        audio?: LibraryAudioTrackItem[];
+        subtitles?: LibrarySubtitleTrackItem[];
+      };
+      if (seq !== tracksRequestSeqRef.current) return;
+      const audio = Array.isArray(data?.audio) ? data.audio : [];
+      const subtitles = Array.isArray(data?.subtitles) ? data.subtitles : [];
+      libraryTracksRef.current = {
+        relPath: signInfo.relPath,
+        exp: signInfo.exp,
+        sig: signInfo.sig,
+        audio,
+        subtitles,
+      };
+      // 当前音轨以播放地址里的 audio 参数为准（切过音轨后地址已带参）；无效时回退默认/第 0 路
+      audioOrdinalRef.current = resolveAudioOrdinal(audio, audioOrdinalFromUrl(mediaUrl));
+      // 字幕选择保持当前 id（换集时已在调用方重置）
+      subtitleIdRef.current = resolveSubtitleId(subtitles, subtitleIdRef.current);
+      syncLibrarySettingsUi();
+    } catch {
+      if (seq !== tracksRequestSeqRef.current) return;
+      libraryTracksRef.current = null;
+      audioOrdinalRef.current = 0;
+      subtitleIdRef.current = '';
+      subtitleOffsetRef.current = 0;
+      syncLibrarySettingsUi();
+    }
+  };
+
   /** 换集：重置每集状态并切换到新媒体源（不重建 ArtPlayer）。 */
-  const loadEpisode = (targetUrl: string) => {
+  const loadEpisode = (targetUrl: string, opts?: { preserveTracks?: boolean }) => {
     if (!targetUrl) return;
+    // 换集/重建链路时丢弃未消费的「切音轨续播位置」
+    switchSeekRef.current = null;
     mediaHealthyRef.current = true;
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
@@ -575,9 +948,12 @@ export function PlayerShell({
     getVideoPrefetcher().stop();
     setError('');
     setShowPoster(true);
+    // 换集/回退源站：重置音轨与字幕；仅「重建同一集的链路」（如广告过滤开关）保留选择
+    if (!opts?.preserveTracks) resetLibraryTrackState();
     const art = artRef.current;
     if (!art) return;
     setupMedia(art.video, targetUrl);
+    void refreshLibraryTracks(targetUrl);
   };
 
   // —— 创建播放器（仅一次，挂载即创建） ——
@@ -668,6 +1044,14 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+    // 媒体库视频：拉取音轨/字幕清单并注入设置面板（非媒体库地址会直接清空设置项）
+    void refreshLibraryTracks(initialUrl);
+    // 新字幕轨 cues 载入后恢复用户设置的偏移量（ArtPlayer 的 subtitleOffset 在无 cues 时无效）
+    art.on('subtitleLoad', () => {
+      if (subtitleOffsetRef.current && subtitleIdRef.current) {
+        applySubtitleOffset(subtitleOffsetRef.current);
+      }
+    });
 
     // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。
     // 默认关闭（设置项 volumeBoost）：不接入时完全不碰音频链路。
@@ -1064,6 +1448,8 @@ export function PlayerShell({
       el?.removeEventListener('mousemove', showControlsOnPointerMove);
       el?.removeEventListener('mouseleave', hideControlsOnMouseLeave);
       if (controlHideTimer) clearTimeout(controlHideTimer);
+      // 让挂起的轨道清单/字幕请求失效
+      tracksRequestSeqRef.current += 1;
       restoreCleanupRef.current?.();
       restoreCleanupRef.current = null;
       Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
@@ -1154,8 +1540,9 @@ export function PlayerShell({
     if (firstAdFilterRef.current) { firstAdFilterRef.current = false; return; }
     // 只有 HLS 链路需要重建 loader；媒体库本地 MP4 / 直链没有分片可过滤，保持不变
     if (artRef.current && hlsRef.current) {
-      // 用当前实际媒体地址：代理回退生效时切广告过滤不应跳回直连形式
-      loadEpisode(currentMediaUrlRef.current || propsRef.current.url);
+      // 用当前实际媒体地址：代理回退生效时切广告过滤不应跳回直连形式；
+      // 同一集的播放链路重建保留已选音轨/字幕（地址里已带 audio 参数）
+      loadEpisode(currentMediaUrlRef.current || propsRef.current.url, { preserveTracks: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adFilter]);

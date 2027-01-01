@@ -122,4 +122,27 @@ describe('GET /api/library/transcode', () => {
     expect((await GET(new Request(url(`${base}&audio=abc`)))).status).toBe(400);
     expect((await GET(new Request(url(`${base}&audio=-1`)))).status).toBe(400);
   });
+
+  it('sub 参数：合法时透传给 ensureTranscodeSegment；非法 → 400；越界/非位图错误映射', async () => {
+    const { signLibraryFile } = await import('@/lib/library-sign');
+    const exp = Date.now() + 600_000;
+    const sig = signLibraryFile(MKV_REL, exp);
+    const base = `?path=${encodeURIComponent(MKV_REL)}&seg=0&exp=${exp}&sig=${sig}`;
+
+    vi.mocked(ensureTranscodeSegment).mockClear();
+    expect((await GET(new Request(url(`${base}&sub=4&audio=1`)))).status).toBe(200);
+    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0, 1, 4);
+
+    vi.mocked(ensureTranscodeSegment).mockClear();
+    expect((await GET(new Request(url(base)))).status).toBe(200);
+    expect(vi.mocked(ensureTranscodeSegment)).toHaveBeenCalledWith(MKV_REL, 0, 0);
+
+    expect((await GET(new Request(url(`${base}&sub=abc`)))).status).toBe(400);
+    expect((await GET(new Request(url(`${base}&sub=-1`)))).status).toBe(400);
+
+    vi.mocked(ensureTranscodeSegment).mockRejectedValueOnce(new Error('字幕流超出范围'));
+    expect((await GET(new Request(url(`${base}&sub=99`)))).status).toBe(404);
+    vi.mocked(ensureTranscodeSegment).mockRejectedValueOnce(new Error('该字幕流不是图片字幕'));
+    expect((await GET(new Request(url(`${base}&sub=3`)))).status).toBe(400);
+  });
 });

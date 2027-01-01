@@ -19,16 +19,19 @@ import { audioOrdinalFromUrl, isLibraryTranscodeUrl } from '@/lib/library-transc
 import type { LibraryAudioTrackItem, LibrarySubtitleTrackItem } from '@/lib/library-tracks';
 import {
   SUBTITLE_OFF_VALUE,
+  alignSubtitleSelectionWithUrl,
   buildAudioChoices,
   buildLibrarySubtitleUrl,
   buildLibraryTracksUrl,
   buildSubtitleChoices,
+  burnSubtitleStreamOf,
   clampSubtitleOffset,
   escapeSettingHtml,
   extractLibrarySignParams,
   resolveAudioOrdinal,
   resolveSubtitleId,
   withAudioOrdinalInUrl,
+  withBurnSubStreamInUrl,
 } from '@/lib/library-track-client';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import {
@@ -219,6 +222,8 @@ export function PlayerShell({
   // 当前选中的音轨序号（audio 参数值）与字幕 id（空串 = 关闭）
   const audioOrdinalRef = useRef(0);
   const subtitleIdRef = useRef('');
+  // 当前烧录进画面的位图字幕流索引（null = 未烧录；由播放地址里的 sub 参数推导）
+  const burnSubStreamRef = useRef<number | null>(null);
   const subtitleOffsetRef = useRef(0);
   // 当前播放地址对应的轨道清单（非媒体库地址 / 拉取失败时为 null）
   const libraryTracksRef = useRef<{
@@ -626,8 +631,9 @@ export function PlayerShell({
   };
 
   // —— 媒体库：音轨 / 字幕 / 字幕偏移 ——
-  // 说明：两端统一由服务端输出 WebVTT（外挂字幕直接读文件转换，内嵌字幕用 ffmpeg 提取），
-  // 音轨切换则切换到「带 audio 参数的转码 HLS 播放列表」，由服务端按音轨转码。
+  // 说明：文本字幕由服务端统一输出 WebVTT（外挂字幕直接读文件转换，内嵌文本字幕用 ffmpeg 提取）；
+  // 位图字幕（PGS / VobSub 等）改为切换到「带 sub=<流索引> 参数的转码 HLS 播放列表」，
+  // 由服务端在按需转码时把字幕硬烧进分片画面；音轨切换则切换到「带 audio 参数的转码 HLS 播放列表」。
   /** 空的 WebVTT data 地址：用于「关闭字幕」——subtitle.switch 空 URL 不会清掉已有 cues */
   const EMPTY_SUBTITLE_VTT_URL = 'data:text/vtt;charset=utf-8;base64,V0VCVlRUCgo=';
   const LIBRARY_AUDIO_ICON =
@@ -688,7 +694,7 @@ export function PlayerShell({
 
     // 2) 字幕：有外挂或内嵌字幕才显示（首项恒为「关闭字幕」）
     if (subtitles.length > 0) {
-      // 不可用的位图字幕改成 button 项（onClick）：点击只提示、不触发 ArtPlayer 的 check 高亮
+      // supported=false 的异常项改成 button 项（onClick）：点击只提示、不触发 ArtPlayer 的 check 高亮
       const subChoices = buildSubtitleChoices(subtitles, subtitleIdRef.current).map((c) =>
         c.disabled
           ? {
@@ -696,7 +702,7 @@ export function PlayerShell({
               html: escapeSettingHtml(c.html),
               icon: LIBRARY_SUBTITLE_ICON,
               onClick: () => {
-                showHint('该字幕是图片字幕，暂不支持');
+                showHint('该字幕暂不支持');
                 return escapeSettingHtml(c.html);
               },
             }
@@ -718,9 +724,7 @@ export function PlayerShell({
         onSelect: (item: { value: string; html: string }) => {
           const raw = typeof item.value === 'string' ? item.value : '';
           if (raw === SUBTITLE_OFF_VALUE || !raw) {
-            subtitleIdRef.current = '';
-            clearSubtitle();
-            syncLibrarySettingsUi();
+            void applySubtitle('');
             return '关闭字幕';
           }
           void applySubtitle(raw);
@@ -731,8 +735,8 @@ export function PlayerShell({
       setting.remove(LIBRARY_SUBTITLE_SETTING);
     }
 
-    // 3) 字幕偏移（秒，-10..10，步进 0.1）：仅在存在字幕时显示
-    if (subtitles.length > 0) {
+    // 3) 字幕偏移（秒，-10..10，步进 0.1）：仅在存在字幕时显示；位图字幕已烧进画面，偏移不适用
+    if (subtitles.length > 0 && burnSubStreamRef.current === null) {
       setting.update({
         name: LIBRARY_SUBTITLE_OFFSET_SETTING,
         html: '字幕偏移',
@@ -764,23 +768,98 @@ export function PlayerShell({
   };
 
   /**
-   * 切换字幕：先自行 fetch 校验响应状态（服务端 415/404/504 会返回中文 JSON 错误），
-   * 再交给 art.subtitle.switch 用 blob 渲染（无扩展名的接口地址必须显式传 type:'vtt'，
-   * 否则 ArtPlayer 按扩展名猜类型会失败）。
+   * 把当前播放链路切到「带/不带 sub 参数」的转码播放列表（位图字幕烧录开关共用）：
+   * 重建播放链路并接续当前播放位置与播放/暂停状态（与切音轨同一套机制）。
+   * 成功返回 true；地址不支持（直连地址等）返回 false。
+   */
+  const switchBurnSubStream = (stream: number | null, label: string, clearText = true): boolean => {
+    const art = artRef.current;
+    const lib = libraryTracksRef.current;
+    if (!art || !lib) return false;
+    const current = currentMediaUrlRef.current || '';
+    const nextUrl = withBurnSubStreamInUrl(current, stream);
+    if (!nextUrl) {
+      showHint(current && !isLibraryTranscodeUrl(current) ? '当前播放地址不支持图片字幕烧录' : '无法切换图片字幕');
+      return false;
+    }
+    const time = typeof art.currentTime === 'number' && Number.isFinite(art.currentTime) ? art.currentTime : 0;
+    const play = !(art.video?.paused ?? true);
+    // 烧录是画面的一部分：不叠加字幕轨（切到文本字幕/关闭时由调用方决定是否清）
+    if (clearText) clearSubtitle();
+    burnSubStreamRef.current = stream;
+    // 让后续 applyAudioOrdinal 改写地址时保留 sub 参数
+    currentMediaUrlRef.current = nextUrl;
+    switchSeekRef.current = { time, play };
+    restoredRef.current = false;
+    recoveryRef.current = new PlaybackRecovery();
+    endedRef.current = false;
+    setupMedia(art.video, nextUrl);
+    syncLibrarySettingsUi();
+    showHint(label);
+    return true;
+  };
+
+  /**
+   * 切换字幕：
+   *   - 位图字幕（PGS / VobSub 等，bitmap=true）：不能转 WebVTT，改为切换带 `sub=<流索引>` 的
+   *     转码播放列表地址，由服务端把字幕硬烧进画面（见 switchBurnSubStream）；
+   *   - 文本字幕：先自行 fetch 校验响应状态（服务端 404/504 会返回中文 JSON 错误），
+   *     再交给 art.subtitle.switch 用 blob 渲染（无扩展名的接口地址必须显式传 type:'vtt'，
+   *     否则 ArtPlayer 按扩展名猜类型会失败）。
    */
   const applySubtitle = async (subId: string) => {
     const art = artRef.current;
     const lib = libraryTracksRef.current;
     if (!art || !lib) return;
     const id = resolveSubtitleId(lib.subtitles, subId);
+    const item = id ? lib.subtitles.find((s) => s.id === id) : undefined;
+    const label = item?.label || '字幕';
+    const hadBurn = burnSubStreamRef.current !== null;
+
+    // 位图字幕：走烧录地址切换
+    const burnStream = burnSubtitleStreamOf(item);
+    if (item && burnStream !== null) {
+      if (subtitleIdRef.current === id && burnSubStreamRef.current === burnStream) {
+        syncLibrarySettingsUi();
+        return;
+      }
+      subtitleIdRef.current = id;
+      if (!switchBurnSubStream(burnStream, `已切换字幕：${label}`)) {
+        // 地址不支持烧录（如直连地址）：回退选择状态
+        subtitleIdRef.current = burnSubStreamRef.current === null ? '' : subtitleIdRef.current;
+        syncLibrarySettingsUi();
+      }
+      return;
+    }
+
+    // 切回文本字幕 / 关闭字幕：若当前在烧录，先把地址里的 sub 去掉并重建链路
+    if (hadBurn) {
+      subtitleIdRef.current = '';
+      if (!switchBurnSubStream(null, id ? `已切换字幕：${label}` : '已关闭字幕', !id)) {
+        syncLibrarySettingsUi();
+        return;
+      }
+      if (!id) return;
+      subtitleIdRef.current = id;
+      // 重建后提前挂文本字幕（与 setupHls 的 switchSeekRef 恢复无冲突）
+      void attachTextSubtitle(id, label);
+      return;
+    }
+
     subtitleIdRef.current = id;
     if (!id) {
       clearSubtitle();
       syncLibrarySettingsUi();
       return;
     }
-    const item = lib.subtitles.find((s) => s.id === id);
-    const label = item?.label || '字幕';
+    await attachTextSubtitle(id, label);
+  };
+
+  /** 拉取文本字幕（服务端转好的 WebVTT）并挂到 ArtPlayer */
+  const attachTextSubtitle = async (id: string, label: string) => {
+    const art = artRef.current;
+    const lib = libraryTracksRef.current;
+    if (!art || !lib) return;
     showHint(`字幕加载中：${label}`);
     const url = buildLibrarySubtitleUrl(lib.relPath, id, lib.exp, lib.sig);
     let tempBlobUrl = '';
@@ -825,6 +904,7 @@ export function PlayerShell({
   /**
    * 切换音轨：切到该音轨对应的转码播放列表（清单里的 playbackUrl，或沿用当前地址改 audio 参数），
    * 重建播放链路并接续当前播放位置与播放/暂停状态（仅转码 HLS 地址可切音轨）。
+   * 当前正在烧录位图字幕时，新地址要保留原地址里的 `sub` 参数（清单的 playbackUrl 只带 audio）。
    */
   const applyAudioOrdinal = (ordinal: number) => {
     const art = artRef.current;
@@ -839,7 +919,13 @@ export function PlayerShell({
       return;
     }
     const item = lib.audio.find((t) => t.ordinal === target);
-    const nextUrl = item?.playbackUrl || withAudioOrdinalInUrl(current, target);
+    let nextUrl: string | null | undefined = item?.playbackUrl || withAudioOrdinalInUrl(current, target);
+    if (nextUrl && burnSubStreamRef.current !== null) {
+      nextUrl =
+        withBurnSubStreamInUrl(nextUrl, burnSubStreamRef.current) ||
+        withAudioOrdinalInUrl(current, target) ||
+        nextUrl;
+    }
     if (!nextUrl) {
       showHint('当前播放地址不支持切换音轨');
       syncLibrarySettingsUi();
@@ -871,6 +957,7 @@ export function PlayerShell({
     audioOrdinalRef.current = 0;
     subtitleIdRef.current = '';
     subtitleOffsetRef.current = 0;
+    burnSubStreamRef.current = null;
     if (hadSubtitle) clearSubtitle();
     syncLibrarySettingsUi();
   };
@@ -889,6 +976,7 @@ export function PlayerShell({
       audioOrdinalRef.current = 0;
       subtitleIdRef.current = '';
       subtitleOffsetRef.current = 0;
+      burnSubStreamRef.current = null;
       if (hadSubtitle) clearSubtitle();
       syncLibrarySettingsUi();
       return;
@@ -913,8 +1001,10 @@ export function PlayerShell({
       };
       // 当前音轨以播放地址里的 audio 参数为准（切过音轨后地址已带参）；无效时回退默认/第 0 路
       audioOrdinalRef.current = resolveAudioOrdinal(audio, audioOrdinalFromUrl(mediaUrl));
-      // 字幕选择保持当前 id（换集时已在调用方重置）
-      subtitleIdRef.current = resolveSubtitleId(subtitles, subtitleIdRef.current);
+      // 字幕选择与烧录状态以播放地址里的 sub 参数为准（与 Web alignSubtitleSelectionWithUrl 一致）
+      const aligned = alignSubtitleSelectionWithUrl(subtitles, subtitleIdRef.current, mediaUrl);
+      subtitleIdRef.current = aligned.subtitleId;
+      burnSubStreamRef.current = aligned.burnSubStream;
       syncLibrarySettingsUi();
     } catch {
       if (seq !== tracksRequestSeqRef.current) return;
@@ -922,6 +1012,7 @@ export function PlayerShell({
       audioOrdinalRef.current = 0;
       subtitleIdRef.current = '';
       subtitleOffsetRef.current = 0;
+      burnSubStreamRef.current = null;
       syncLibrarySettingsUi();
     }
   };

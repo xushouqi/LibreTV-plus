@@ -442,6 +442,43 @@ describe('buildTranscodeArgs 音轨映射', () => {
     expect(transcodeSegmentFile(rel, 3)).not.toContain('a1');
     expect(transcodeSegmentFile(rel, 3, undefined, 2)).toContain('a2');
     expect(transcodeSegmentFile(rel, 3, undefined, 2)).toMatch(/a2[\\/]+seg_3\.ts$/);
+    // 烧录字幕再分一层 s<流索引>（不同字幕/不烧录互不覆盖）
+    expect(transcodeFileDir(rel, undefined, 0, 4)).toMatch(/s4$/);
+    expect(transcodeFileDir(rel, undefined, 1, 4)).toMatch(/a1[\\/]+s4$/);
+    expect(transcodeSegmentFile(rel, 3, undefined, 0, 4)).toMatch(/s4[\\/]+seg_3\.ts$/);
+    expect(transcodeFileDir(rel, undefined, 0, 4)).not.toBe(transcodeFileDir(rel));
+  });
+
+  it('位图字幕硬烧录参数：主输入不变，另起预滚字幕输入 + setpts/scale2ref/overlay', async () => {
+    const { buildTranscodeArgs } = await import('./library-transcode-service');
+    const { TRANSCODE_BURN_PREROLL_SECONDS } = await import('./library-transcode');
+    expect(TRANSCODE_BURN_PREROLL_SECONDS).toBe(10);
+    const args = buildTranscodeArgs({ ...base, audioOrdinal: 1, burnSubStream: 4 });
+    const joined = args.join(' ');
+    // 主输入保持原样：-ss T -t dur -i SRC；字幕输入预滚 10 秒、时长 dur+10
+    expect(args.slice(args.indexOf('-ss'), args.indexOf('-i') + 2)).toEqual([
+      '-ss', '100.000', '-t', '4.004', '-i', '/media/movies/a.mkv',
+    ]);
+    const secondInput = args.indexOf('-i', args.indexOf('-i') + 1);
+    expect(args.slice(secondInput - 4, secondInput + 2)).toEqual([
+      '-ss', '90.000', '-t', '14.004', '-i', '/media/movies/a.mkv',
+    ]);
+    expect(joined).toContain('-map [v]');
+    expect(joined).toContain("format=yuv420p[base]");
+    expect(joined).toContain('[1:4]setpts=PTS-10.000/TB[sub]');
+    expect(joined).toContain('[base][sub]scale2ref=w=iw:h=ih:flags=bilinear[bs][ss]');
+    expect(joined).toContain('[bs][ss]overlay=eof_action=pass:shortest=0,format=yuv420p[v]');
+    // 不再用 -vf（改由 filter_complex 处理），也没有 -sn
+    expect(args).not.toContain('-vf');
+    expect(args).not.toContain('-sn');
+    expect(joined).toContain('-map 0:a:1?');
+    expect(joined).toContain('-output_ts_offset 100.000');
+    expect(joined).toContain('-c:v libx264');
+    // 起点在预滚之内（start < preroll）时不能负 seek：字幕输入从 0 起、setpts 减去实际预滚
+    const early = buildTranscodeArgs({ ...base, startSeconds: 3, durationSeconds: 4, burnSubStream: 4 });
+    const earlyJoined = early.join(' ');
+    expect(earlyJoined).toContain('-ss 0.000 -t 7.000 -i /media/movies/a.mkv');
+    expect(earlyJoined).toContain('[1:4]setpts=PTS-3.000/TB[sub]');
   });
 });
 

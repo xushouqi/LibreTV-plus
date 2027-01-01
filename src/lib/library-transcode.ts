@@ -43,6 +43,35 @@ export const TRANSCODE_MAX_HEIGHT = 1080;
 /** 4K 源在无硬件加速时只降到 720p（i5-4590 解码 4K HEVC 本身就只有 0.9x 实时） */
 export const TRANSCODE_4K_MAX_HEIGHT = 720;
 
+/**
+ * 位图字幕（PGS / VobSub / DVB）硬烧录时，字幕输入相对视频输入的「预滚秒数」。
+ *
+ * 为什么必须预滚：ffmpeg 用 `-ss T` 单输入 seek 时，位图字幕解码器拿不到完整的显示集
+ * （RLE 组成 / 调色板），跨段字幕（分片起点落在字幕中间）会解出全透明空帧（NAS 实测）。
+ * 给字幕输入提前 10 秒起读、再用 `setpts=PTS-10/TB` 把时间轴拉回，实测 PGS 与 VobSub
+ * 都能在任意分片起点正确烧录；10 秒足够覆盖常规字幕显示集（最长一般 < 8 秒）。
+ */
+export const TRANSCODE_BURN_PREROLL_SECONDS = 10;
+
+/** 烧录字幕流校验失败原因（路由与转码服务共用） */
+export type BurnSubtitleErrorCode = 'subtitle-not-found' | 'subtitle-not-bitmap';
+
+/** 烧录字幕流校验结果（subIndex 为 ffprobe 绝对流索引，与字幕 id `e:<index>` 一致） */
+export function validateBurnSubtitleStream(
+  codecs: LibraryMediaCodecs | null | undefined,
+  subIndex: number
+): { ok: true; codec?: string } | { ok: false; code: BurnSubtitleErrorCode } {
+  const stream = codecs?.subtitleTracks?.find((s) => s.index === subIndex);
+  if (!stream) return { ok: false, code: 'subtitle-not-found' };
+  if (!stream.bitmap) return { ok: false, code: 'subtitle-not-bitmap' };
+  return { ok: true, codec: stream.codec };
+}
+
+/** 烧录字幕校验失败的中文提示（路由直接透出给客户端） */
+export function burnSubtitleErrorMessage(code: BurnSubtitleErrorCode): string {
+  return code === 'subtitle-not-found' ? '字幕流超出范围' : '该字幕流不是图片字幕，无需烧录';
+}
+
 /** 把环境变量里的分片时长夹到合法范围 */
 export function clampSegmentSeconds(raw: string | number | undefined | null): number {
   const n = typeof raw === 'number' ? raw : parseFloat(String(raw ?? '').trim());
@@ -256,36 +285,69 @@ export function transcodeSegmentStart(
   return idx * transcodeSegmentDuration(fps, segmentSeconds);
 }
 
-/** 生成单个分片的地址（path + seg + 签名；audio>0 时带 audio 参数选择音轨） */
+/**
+ * 生成单个分片的地址（path + seg + 签名；audio>0 时带 audio 参数选择音轨；
+ * burnSubStream >= 0 时带 sub 参数把该位图字幕硬烧进画面）。
+ */
 export function libraryTranscodeSegmentUrl(
   relPath: string,
   seg: number,
   exp: string | number,
   sig: string,
-  audioOrdinal?: number
+  audioOrdinal?: number,
+  burnSubStream?: number
 ): string {
   const params = new URLSearchParams();
   params.set('path', relPath);
   params.set('seg', String(seg));
   if (audioOrdinal && audioOrdinal > 0) params.set('audio', String(audioOrdinal));
+  if (typeof burnSubStream === 'number' && Number.isInteger(burnSubStream) && burnSubStream >= 0) {
+    params.set('sub', String(burnSubStream));
+  }
   params.set('exp', String(exp));
   params.set('sig', sig);
   return `${LIBRARY_TRANSCODE_SEGMENT_ROUTE}?${params.toString()}`;
 }
 
-/** 生成播放列表地址（/api/library/transcode.m3u8?path=..&exp=..&sig=..；audio>0 时带 audio 参数） */
+/**
+ * 生成播放列表地址（/api/library/transcode.m3u8?path=..&exp=..&sig=..；
+ * audio>0 时带 audio 参数；burnSubStream >= 0 时带 sub 参数把位图字幕硬烧进画面）。
+ */
 export function libraryTranscodePlaylistUrl(
   relPath: string,
   exp: string | number,
   sig: string,
-  audioOrdinal?: number
+  audioOrdinal?: number,
+  burnSubStream?: number
 ): string {
   const params = new URLSearchParams();
   params.set('path', relPath);
   if (audioOrdinal && audioOrdinal > 0) params.set('audio', String(audioOrdinal));
+  if (typeof burnSubStream === 'number' && Number.isInteger(burnSubStream) && burnSubStream >= 0) {
+    params.set('sub', String(burnSubStream));
+  }
   params.set('exp', String(exp));
   params.set('sig', sig);
   return `${LIBRARY_TRANSCODE_PLAYLIST_ROUTE}?${params.toString()}`;
+}
+
+/** 解析烧录字幕流索引参数（`sub=<非负整数>`）；缺省/非法返回 null */
+export function parseTranscodeSubParam(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  return n;
+}
+
+/** 从转码地址里取烧录字幕流索引；缺省/非法返回 null（表示不烧录） */
+export function burnSubStreamFromUrl(url: string | null | undefined): number | null {
+  if (!url || typeof url !== 'string') return null;
+  const q = url.indexOf('?');
+  if (q < 0) return null;
+  const raw = new URLSearchParams(url.slice(q + 1).split('#')[0]).get('sub');
+  return parseTranscodeSubParam(raw);
 }
 
 /** 解析音轨序号参数（`audio=<非负整数>`）；缺省/非法返回 null */
@@ -380,6 +442,11 @@ export interface TranscodePlaylistInput {
   segmentSeconds?: number;
   /** 选中的音轨序号（对应 LibraryAudioTrack.ordinal；缺省/0 用第一路音轨） */
   audioOrdinal?: number;
+  /**
+   * 硬烧进画面的位图字幕流索引（ffprobe 绝对流索引，即字幕 id `e:<index>` 的 index；
+   * 缺省/undefined 表示不烧录）。带此参数时每个分片 URL 带 `sub=<index>`。
+   */
+  burnSubStream?: number;
 }
 
 /**
@@ -407,7 +474,16 @@ export function buildTranscodePlaylist(input: TranscodePlaylistInput): string | 
   ];
   for (let i = 0; i < count; i += 1) {
     lines.push(`#EXTINF:${transcodeSegmentDurationAt(i, dur, input.fps, seg).toFixed(3)},`);
-    lines.push(libraryTranscodeSegmentUrl(input.relPath, i, input.exp, input.sig, input.audioOrdinal));
+    lines.push(
+      libraryTranscodeSegmentUrl(
+        input.relPath,
+        i,
+        input.exp,
+        input.sig,
+        input.audioOrdinal,
+        input.burnSubStream
+      )
+    );
   }
   lines.push('#EXT-X-ENDLIST');
   return lines.join('\n') + '\n';

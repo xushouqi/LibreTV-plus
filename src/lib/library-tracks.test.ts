@@ -67,12 +67,15 @@ describe('音轨标签', () => {
 });
 
 describe('字幕清单条目', () => {
-  it('内嵌：文本类 supported，位图类 supported=false 且标图片字幕', () => {
-    const items = buildEmbeddedSubtitleItems([
-      { index: 3, codec: 'subrip', language: 'chi', title: '简体', isDefault: true },
-      { index: 4, codec: 'ass', language: 'eng', isForced: true },
-      { index: 5, codec: 'hdmv_pgs_subtitle', language: 'jpn', bitmap: true },
-    ]);
+  it('内嵌：文本类 supported，位图类 2.25.31 起也 supported 并标烧录、带烧录地址', () => {
+    const items = buildEmbeddedSubtitleItems(
+      [
+        { index: 3, codec: 'subrip', language: 'chi', title: '简体', isDefault: true },
+        { index: 4, codec: 'ass', language: 'eng', isForced: true },
+        { index: 5, codec: 'hdmv_pgs_subtitle', language: 'jpn', bitmap: true },
+      ],
+      (streamIndex) => `/api/library/transcode.m3u8?path=a.mkv&sub=${streamIndex}&exp=1&sig=2`
+    );
     expect(items).toHaveLength(3);
     expect(items[0]).toMatchObject({
       id: 'e:3',
@@ -86,9 +89,13 @@ describe('字幕清单条目', () => {
     expect(items[0].label).toContain('SRT');
     expect(items[1]).toMatchObject({ id: 'e:4', format: 'ass', isForced: true, supported: true });
     expect(items[1].label).toContain('强制');
-    expect(items[2]).toMatchObject({ id: 'e:5', bitmap: true, supported: false });
+    expect(items[2]).toMatchObject({ id: 'e:5', bitmap: true, supported: true });
     expect(items[2].label).toContain('PGS');
-    expect(items[2].label).toContain('暂不支持');
+    expect(items[2].label).toContain('烧录');
+    expect(items[2].label).not.toContain('暂不支持');
+    expect(items[2].playbackUrl).toContain('sub=5');
+    // 文本字幕不下发烧录地址（仍走 /api/library/subtitle）
+    expect(items[0].playbackUrl).toBeUndefined();
   });
 
   it('外挂：语言/格式/标题', () => {

@@ -69,7 +69,7 @@ describe('GET /api/library/tracks', () => {
     expect((await GET(req('?path=movies/x/evil.txt'))).status).toBe(404);
   });
 
-  it('已登录：返回音轨与外挂+内嵌字幕清单（外挂在前，位图字幕标不支持）', async () => {
+  it('已登录：返回音轨与外挂+内嵌字幕清单（外挂在前，位图字幕可选并带烧录地址）', async () => {
     const res = await GET(req(`?path=${encodeURIComponent(VIDEO_REL)}`));
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -94,7 +94,16 @@ describe('GET /api/library/tracks', () => {
     expect(ext.label).toContain('简体中文');
     const emb = body.subtitles[2];
     expect(emb).toMatchObject({ kind: 'embedded', format: 'srt', supported: true });
-    expect(body.subtitles[3]).toMatchObject({ kind: 'embedded', bitmap: true, supported: false });
+    // 2.25.31 起位图字幕可选（服务端硬烧录）：带 sub=<流索引> 的转码播放列表地址
+    expect(body.subtitles[3]).toMatchObject({ kind: 'embedded', bitmap: true, supported: true });
+    expect(body.subtitles[3].playbackUrl).toContain('/api/library/transcode.m3u8?');
+    expect(body.subtitles[3].playbackUrl).toContain('sub=4');
+    expect(body.subtitles[3].playbackUrl).toContain('exp=');
+    expect(body.subtitles[3].playbackUrl).toContain('sig=');
+    expect(body.subtitles[3].label).toContain('烧录');
+    // 文本字幕不给烧录地址
+    expect(body.subtitles[2].playbackUrl).toBeUndefined();
+    expect(body.subtitles[0].playbackUrl).toBeUndefined();
   });
 
   it('带有效签名：每条音轨带 audio 参数且复用同一 exp/sig；0 号音轨不带 audio 参数', async () => {

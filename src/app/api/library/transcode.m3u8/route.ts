@@ -3,7 +3,13 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { isLibraryEnabled } from '@/lib/library-config';
 import { verifyLibraryFileSignature } from '@/lib/library-sign';
-import { buildTranscodePlaylist, parseTranscodeAudioParam } from '@/lib/library-transcode';
+import {
+  buildTranscodePlaylist,
+  burnSubtitleErrorMessage,
+  parseTranscodeAudioParam,
+  parseTranscodeSubParam,
+  validateBurnSubtitleStream,
+} from '@/lib/library-transcode';
 import {
   getTranscodeSegmentSeconds,
   probeLibraryMedia,
@@ -53,6 +59,13 @@ export async function GET(req: Request) {
     return jsonError('非法的音轨序号 audio', 400);
   }
 
+  // sub 参数可缺省（不烧录）；带了就必须是合法非负整数（位图字幕流的 ffprobe 绝对流索引）
+  const rawSub = url.searchParams.get('sub');
+  const burnSub = parseTranscodeSubParam(rawSub);
+  if (rawSub !== null && burnSub === null) {
+    return jsonError('非法的字幕流索引 sub', 400);
+  }
+
   const codecs = await probeLibraryMedia(target.relPath);
   if (!codecs?.durationSeconds || codecs.durationSeconds <= 0) {
     return jsonError('无法探测媒体时长，暂不能转码播放', 500);
@@ -60,6 +73,15 @@ export async function GET(req: Request) {
   const audioCount = codecs.audioTracks?.length || (codecs.acodec ? 1 : 0);
   if (audioOrdinal && audioOrdinal >= audioCount) {
     return jsonError('音轨号超出范围', 404);
+  }
+  if (burnSub !== null) {
+    const check = validateBurnSubtitleStream(codecs, burnSub);
+    if (!check.ok) {
+      return jsonError(
+        burnSubtitleErrorMessage(check.code),
+        check.code === 'subtitle-not-found' ? 404 : 400
+      );
+    }
   }
 
   const playlist = buildTranscodePlaylist({
@@ -70,6 +92,7 @@ export async function GET(req: Request) {
     sig,
     segmentSeconds: getTranscodeSegmentSeconds(),
     audioOrdinal: audioOrdinal ?? 0,
+    burnSubStream: burnSub ?? undefined,
   });
   if (!playlist) return jsonError('生成播放列表失败', 500);
 

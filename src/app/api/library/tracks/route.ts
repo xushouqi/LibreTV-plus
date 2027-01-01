@@ -16,7 +16,8 @@ export const dynamic = 'force-dynamic';
  * 给每条音轨生成带 audio 参数的转码地址）。
  * 返回 `{ audio: [...], subtitles: [...] }`：
  *   - audio 每条含 ordinal（切音轨的 `audio=` 参数值）、语言/编码/声道/标题、label、playbackUrl；
- *   - subtitles 合并外挂（f:<文件名>）与内嵌（e:<流索引>），位图字幕标 supported=false。
+ *   - subtitles 合并外挂（f:<文件名>）与内嵌（e:<流索引>）；位图字幕（bitmap=true）2.25.31 起
+ *     也可选（supported=true），带 `playbackUrl`（含 `sub=<流索引>` 与签名，服务端硬烧录）。
  */
 export async function GET(req: Request) {
   const guarded = guardRequest(req);

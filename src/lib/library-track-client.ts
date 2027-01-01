@@ -78,7 +78,7 @@ export interface SubtitleChoiceItem {
   html: string;
   /** 是否当前选中 */
   default: boolean;
-  /** 是否可用（位图字幕置 false，仍展示但不可选） */
+  /** 是否可用（仅 supported=false 的服务端旧响应会置 true，正常不再出现） */
   disabled?: boolean;
 }
 
@@ -87,7 +87,7 @@ export const SUBTITLE_OFF_VALUE = '__off__';
 
 /**
  * 构建字幕选择列表：第一项「关闭字幕」，其后每个字幕轨一项（带语言/格式标签）。
- * 位图字幕（supported=false）保留展示但标 disabled（不可播放）。
+ * 2.25.31 起位图字幕也可选（服务端硬烧录），只有 supported=false 的异常项才标 disabled。
  */
 export function buildSubtitleChoices(
   subtitles: LibrarySubtitleTrackItem[] | null | undefined,
@@ -202,4 +202,82 @@ export function withAudioOrdinalInUrl(
   if (ordinal > 0) params.set('audio', String(ordinal));
   else params.delete('audio');
   return `${pathname}?${params.toString()}`;
+}
+
+/**
+ * 位图字幕的硬烧录流索引：字幕 id 为 `e:<流索引>` 且 bitmap=true 时返回该流索引，
+ * 其余（文本字幕、外挂字幕、关闭字幕）返回 null。
+ *
+ * 位图字幕不走 `/api/library/subtitle`（那是文本→WebVTT），而是切换带 `sub=<索引>` 的
+ * 转码播放列表地址，由服务端把字幕烧进 HLS 分片画面。
+ */
+export function burnSubtitleStreamOf(
+  item: Pick<LibrarySubtitleTrackItem, 'id' | 'bitmap'> | null | undefined
+): number | null {
+  if (!item || !item.bitmap) return null;
+  const m = /^e:(\d+)$/.exec(item.id || '');
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+/** 从转码播放地址里取烧录字幕流索引（`sub=<非负整数>`）；缺省/非法返回 null */
+export function burnSubStreamFromUrl(url: string | null | undefined): number | null {
+  if (!url || typeof url !== 'string') return null;
+  const q = url.indexOf('?');
+  if (q < 0) return null;
+  const raw = new URLSearchParams(url.slice(q + 1).split('#')[0]).get('sub');
+  if (raw === null) return null;
+  const s = raw.trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+/**
+ * 改写转码播放列表地址的 `sub` 参数（位图字幕硬烧录）：
+ *   - stream 为数字 → 设置 `sub=<stream>`；
+ *   - stream 为 null → 删除 `sub`（取消烧录 / 切回文本字幕）。
+ * 保留 path/audio/exp/sig 等其余参数。非转码播放列表地址返回 null。
+ */
+export function withBurnSubStreamInUrl(
+  playlistUrl: string | null | undefined,
+  stream: number | null
+): string | null {
+  if (!playlistUrl || typeof playlistUrl !== 'string') return null;
+  const q = playlistUrl.indexOf('?');
+  if (q < 0) return null;
+  const pathname = playlistUrl.slice(0, q);
+  if (!pathname.endsWith('/api/library/transcode.m3u8')) return null;
+  const params = new URLSearchParams(playlistUrl.slice(q + 1).split('#')[0]);
+  if (typeof stream === 'number' && Number.isInteger(stream) && stream >= 0) {
+    params.set('sub', String(stream));
+  } else {
+    params.delete('sub');
+  }
+  return `${pathname}?${params.toString()}`;
+}
+
+/**
+ * 以「当前播放地址」为准对齐字幕选择与烧录状态（拉取清单 / 重建链路后调用）：
+ *   - 地址带 `sub=<流>` → 选中项必须是该流对应的位图字幕（找不到则该流无效 → 取消选择）；
+ *   - 地址不带 `sub` → 若之前选中的是位图字幕，说明已不在烧录（例如换集回到裸地址）→ 清空选择。
+ * 文本字幕选择保持原值（由 resolveSubtitleId 校验有效性）。
+ */
+export function alignSubtitleSelectionWithUrl(
+  subtitles: LibrarySubtitleTrackItem[] | null | undefined,
+  selectedId: string | null | undefined,
+  url: string | null | undefined
+): { subtitleId: string; burnSubStream: number | null } {
+  const list = Array.isArray(subtitles) ? subtitles : [];
+  const burn = burnSubStreamFromUrl(url);
+  let id = resolveSubtitleId(list, selectedId);
+  if (burn !== null) {
+    const hit = list.find((s) => burnSubtitleStreamOf(s) === burn);
+    id = hit ? hit.id : '';
+  } else {
+    const sel = list.find((s) => s.id === id);
+    if (sel && sel.bitmap) id = '';
+  }
+  return { subtitleId: id, burnSubStream: burn };
 }

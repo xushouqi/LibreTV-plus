@@ -1,17 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   SUBTITLE_OFF_VALUE,
+  alignSubtitleSelectionWithUrl,
   buildAudioChoices,
   buildLibrarySubtitleUrl,
   buildLibraryTracksUrl,
   buildSubtitleChoices,
+  burnSubStreamFromUrl,
+  burnSubtitleStreamOf,
   clampSubtitleOffset,
   escapeSettingHtml,
   extractLibrarySignParams,
   resolveAudioOrdinal,
   resolveSubtitleId,
   withAudioOrdinalInUrl,
+  withBurnSubStreamInUrl,
 } from './library-track-client';
+import type { LibrarySubtitleTrackItem } from './library-tracks';
 
 describe('extractLibrarySignParams', () => {
   it('直连 file 与转码 m3u8 都能取 path/exp/sig', () => {
@@ -62,20 +67,26 @@ describe('buildLibrarySubtitleUrl', () => {
 describe('buildSubtitleChoices', () => {
   const subs = [
     { id: 'f:a.chs.srt', kind: 'external' as const, format: 'srt', formatLabel: 'SRT', languageLabel: '简体中文', isDefault: false, isForced: false, bitmap: false, supported: true, label: '简体中文 · SRT' },
-    { id: 'e:4', kind: 'embedded' as const, format: 'hdmv_pgs_subtitle', formatLabel: 'PGS', isDefault: false, isForced: false, bitmap: true, supported: false, label: '日语 · PGS（图片字幕，暂不支持）' },
+    { id: 'e:4', kind: 'embedded' as const, format: 'hdmv_pgs_subtitle', formatLabel: 'PGS', isDefault: false, isForced: false, bitmap: true, supported: true, label: '日语 · PGS（图片字幕 · 烧录）' },
   ];
-  it('首项关闭字幕，选中项标 default，位图项 disabled', () => {
+  it('首项关闭字幕，选中项标 default，位图项可正常选择', () => {
     const off = buildSubtitleChoices(subs, '');
     expect(off[0]).toMatchObject({ value: SUBTITLE_OFF_VALUE, html: '关闭字幕', default: true });
     expect(off).toHaveLength(3);
     expect(off[1]).toMatchObject({ value: 'f:a.chs.srt', default: false });
     expect(off[1].disabled).toBeUndefined();
-    expect(off[2].disabled).toBe(true);
-    expect(off[2].html).toContain('不可用');
+    expect(off[2].disabled).toBeUndefined();
+    expect(off[2].html).toContain('烧录');
 
     const on = buildSubtitleChoices(subs, 'f:a.chs.srt');
     expect(on[0].default).toBe(false);
     expect(on[1].default).toBe(true);
+
+    const bit = buildSubtitleChoices(subs, 'e:4');
+    expect(bit[2].default).toBe(true);
+    // 旧服务端仍返回 supported=false 的异常项时才 disabled
+    const legacy = buildSubtitleChoices([{ ...subs[1], supported: false }], '');
+    expect(legacy[1].disabled).toBe(true);
   });
   it('空清单只有关闭字幕', () => {
     expect(buildSubtitleChoices(null, 'x')).toHaveLength(1);
@@ -105,13 +116,15 @@ describe('buildAudioChoices / resolveAudioOrdinal', () => {
 describe('resolveSubtitleId', () => {
   const subs = [
     { id: 'f:a.chs.srt', kind: 'external' as const, format: 'srt', formatLabel: 'SRT', isDefault: false, isForced: false, bitmap: false, supported: true, label: 'x' },
-    { id: 'e:4', kind: 'embedded' as const, format: 'pgs', formatLabel: 'PGS', isDefault: false, isForced: false, bitmap: true, supported: false, label: 'y' },
+    { id: 'e:4', kind: 'embedded' as const, format: 'pgs', formatLabel: 'PGS', isDefault: false, isForced: false, bitmap: true, supported: true, label: 'y' },
   ];
-  it('有效返回原 id，未选/不可用返回空串', () => {
+  it('有效返回原 id（含位图字幕），未选/不存在返回空串', () => {
     expect(resolveSubtitleId(subs, 'f:a.chs.srt')).toBe('f:a.chs.srt');
-    expect(resolveSubtitleId(subs, 'e:4')).toBe('');
+    expect(resolveSubtitleId(subs, 'e:4')).toBe('e:4');
     expect(resolveSubtitleId(subs, 'nope')).toBe('');
     expect(resolveSubtitleId(subs, null)).toBe('');
+    // 旧服务端 supported=false 的项仍不可选
+    expect(resolveSubtitleId([{ ...subs[1], supported: false }], 'e:4')).toBe('');
   });
 });
 
@@ -147,5 +160,66 @@ describe('withAudioOrdinalInUrl', () => {
     expect(withAudioOrdinalInUrl('/api/library/file?path=a.mp4', 1)).toBeNull();
     expect(withAudioOrdinalInUrl('/api/proxy?url=x', 1)).toBeNull();
     expect(withAudioOrdinalInUrl(null, 1)).toBeNull();
+  });
+});
+
+describe('位图字幕烧录地址（burn helpers）', () => {
+  it('burnSubtitleStreamOf 只认位图内嵌字幕', () => {
+    expect(burnSubtitleStreamOf({ id: 'e:4', bitmap: true })).toBe(4);
+    expect(burnSubtitleStreamOf({ id: 'e:4', bitmap: false })).toBeNull();
+    expect(burnSubtitleStreamOf({ id: 'f:a.sup', bitmap: true })).toBeNull();
+    expect(burnSubtitleStreamOf(null)).toBeNull();
+  });
+  it('withBurnSubStreamInUrl 设置/删除 sub 并保留其余参数', () => {
+    const base = '/api/library/transcode.m3u8?path=tv%2Fb.mkv&exp=2&sig=y';
+    expect(withBurnSubStreamInUrl(base, 4)).toBe(
+      '/api/library/transcode.m3u8?path=tv%2Fb.mkv&exp=2&sig=y&sub=4'
+    );
+    const withAudio = `${base}&audio=1&sub=4`;
+    expect(withBurnSubStreamInUrl(withAudio, 2)).toContain('audio=1');
+    expect(withBurnSubStreamInUrl(withAudio, 2)).toContain('sub=2');
+    expect(withBurnSubStreamInUrl(withAudio, null)).toBe(
+      '/api/library/transcode.m3u8?path=tv%2Fb.mkv&exp=2&sig=y&audio=1'
+    );
+    expect(withBurnSubStreamInUrl('/api/library/file?path=a.mp4', 1)).toBeNull();
+    expect(withBurnSubStreamInUrl(null, 1)).toBeNull();
+  });
+  it('burnSubStreamFromUrl 解析 sub 参数', () => {
+    expect(burnSubStreamFromUrl('/api/library/transcode.m3u8?path=a&sub=3')).toBe(3);
+    expect(burnSubStreamFromUrl('/api/library/transcode.m3u8?path=a')).toBeNull();
+    expect(burnSubStreamFromUrl('/api/library/transcode.m3u8?path=a&sub=x')).toBeNull();
+  });
+  it('alignSubtitleSelectionWithUrl 以地址 sub 为准对齐字幕选择', () => {
+    const sub = (
+      id: string,
+      bitmap: boolean
+    ): LibrarySubtitleTrackItem => ({
+      id,
+      kind: id.startsWith('f:') ? 'external' : 'embedded',
+      format: bitmap ? 'hdmv_pgs_subtitle' : 'subrip',
+      formatLabel: bitmap ? 'PGS' : 'SRT',
+      isDefault: false,
+      isForced: false,
+      label: id,
+      bitmap,
+      supported: true,
+    });
+    const subs = [sub('f:a.srt', false), sub('e:4', true), sub('e:5', true)];
+    expect(alignSubtitleSelectionWithUrl(subs, '', '/x/api/library/transcode.m3u8?path=a&sub=4')).toEqual({
+      subtitleId: 'e:4',
+      burnSubStream: 4,
+    });
+    expect(alignSubtitleSelectionWithUrl(subs, 'e:4', '/x/api/library/transcode.m3u8?path=a')).toEqual({
+      subtitleId: '',
+      burnSubStream: null,
+    });
+    expect(alignSubtitleSelectionWithUrl(subs, 'f:a.srt', '/x/api/library/transcode.m3u8?path=a')).toEqual({
+      subtitleId: 'f:a.srt',
+      burnSubStream: null,
+    });
+    expect(alignSubtitleSelectionWithUrl(subs, '', '/x/api/library/transcode.m3u8?path=a&sub=9')).toEqual({
+      subtitleId: '',
+      burnSubStream: 9,
+    });
   });
 });

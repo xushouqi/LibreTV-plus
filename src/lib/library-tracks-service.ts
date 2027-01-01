@@ -31,7 +31,8 @@ import { probeLibraryMedia } from './library-transcode-service';
  * 媒体库「音轨 / 字幕」执行层：
  *   - 轨道清单：ffprobe 探测多音轨 + 内嵌字幕流，扫描同目录同基名的外挂字幕文件；
  *   - 字幕内容：外挂字幕直接读文件（自动识别 UTF-8/UTF-16/GB18030）转 WebVTT；
- *     内嵌文本字幕用 ffmpeg 提取（`-map 0:<index> -f webvtt`）转 WebVTT；位图字幕不支持。
+ *     内嵌文本字幕用 ffmpeg 提取（`-map 0:<index> -f webvtt`）转 WebVTT；位图字幕不转文本，
+ *     清单里给带 `sub=<流索引>` 的转码播放列表地址，由转码链路硬烧进画面（见 library-transcode-service）。
  *
  * 所有入口都先经 isLibraryMediaPath 白名单 + resolveInsideRoot 越界校验；
  * 外挂字幕文件名必须满足 isSidecarSubtitleFileName（同目录同基名 + 字幕扩展名），
@@ -153,7 +154,13 @@ export async function listLibraryTracks(
       ? libraryTranscodePlaylistUrl(relPath, exp as string | number, sig as string, ordinal)
       : undefined
   );
-  const embedded = buildEmbeddedSubtitleItems(codecs.subtitleTracks);
+  // 位图字幕（PGS/VobSub 等）不能转 WebVTT：给每路生成带 sub=<流索引> 的转码播放列表地址，
+  // 客户端选中后切到该地址由服务端硬烧进画面（文本字幕的 playbackUrl 不下发，仍走 /api/library/subtitle）
+  const embedded = buildEmbeddedSubtitleItems(codecs.subtitleTracks, (streamIndex) =>
+    hasSign
+      ? libraryTranscodePlaylistUrl(relPath, exp as string | number, sig as string, 0, streamIndex)
+      : undefined
+  );
   const externalFiles = await listSidecarSubtitleFiles(relPath);
   const videoStem = videoStemOf(relPath.split('/').pop() || '');
   const external = buildExternalSubtitleItems(externalFiles, videoStem);

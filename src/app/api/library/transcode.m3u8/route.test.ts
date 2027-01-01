@@ -138,6 +138,53 @@ describe('GET /api/library/transcode.m3u8', () => {
     const bad = await GET(new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&audio=abc`));
     expect(bad.status).toBe(400);
   });
+
+  it('sub 参数：位图字幕则分片 URL 带 sub；非位图 400；不存在 404；非法 400', async () => {
+    const { libraryTranscodePlaylistUrl } = await import('@/lib/library-transcode');
+    const { signLibraryFile } = await import('@/lib/library-sign');
+    const exp = Date.now() + 600_000;
+    const sig = signLibraryFile(MKV_REL, exp);
+    vi.mocked(probeLibraryMedia).mockResolvedValue({
+      vcodec: 'hevc',
+      acodec: 'ac3',
+      durationSeconds: 12,
+      fps: 30,
+      audioTracks: [
+        { index: 1, ordinal: 0, codec: 'ac3' },
+        { index: 2, ordinal: 1, codec: 'aac' },
+      ],
+      subtitleTracks: [
+        { index: 3, codec: 'subrip', language: 'chi' },
+        { index: 4, codec: 'hdmv_pgs_subtitle', language: 'chi', bitmap: true },
+      ],
+    });
+    const ok = await GET(
+      new Request(`http://localhost${libraryTranscodePlaylistUrl(MKV_REL, exp, sig, 1, 4)}`)
+    );
+    expect(ok.status).toBe(200);
+    const text = await ok.text();
+    const segLines = text.split('\n').filter((l) => l.startsWith('/api/library/transcode?'));
+    expect(segLines).toHaveLength(3);
+    for (const line of segLines) {
+      expect(line).toContain('sub=4');
+      expect(line).toContain('audio=1');
+    }
+    // 非位图字幕不烧录 → 400
+    const notBitmap = await GET(
+      new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&sub=3`)
+    );
+    expect(notBitmap.status).toBe(400);
+    // 不存在的字幕流 → 404
+    const missing = await GET(
+      new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&sub=99`)
+    );
+    expect(missing.status).toBe(404);
+    // 非法 sub 参数 → 400
+    const bad = await GET(
+      new Request(`http://localhost/api/library/transcode.m3u8?path=${encodeURIComponent(MKV_REL)}&exp=${exp}&sig=${sig}&sub=abc`)
+    );
+    expect(bad.status).toBe(400);
+  });
 });
 
 describe('HEAD /api/library/transcode.m3u8', () => {

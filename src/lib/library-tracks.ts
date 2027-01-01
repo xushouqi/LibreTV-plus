@@ -47,10 +47,15 @@ export interface LibrarySubtitleTrackItem {
   title?: string;
   isDefault: boolean;
   isForced: boolean;
-  /** 位图字幕（PGS / VobSub 等，需 OCR，当前不支持文本化） */
+  /** 位图字幕（PGS / VobSub 等）：不转 WebVTT，选中后由服务端硬烧进转码画面 */
   bitmap: boolean;
-  /** 是否可以在播放器里选择（文本类为 true；位图字幕为 false） */
+  /**
+   * 是否可以在播放器里选择。2.25.31 起位图字幕也可选（走服务端硬烧录）：
+   * 文本字幕经 `/api/library/subtitle` 以 WebVTT 渲染；位图字幕切换带 `sub=` 的转码播放地址。
+   */
   supported: boolean;
+  /** 位图字幕硬烧进画面的转码播放列表地址（带 sub=<流索引> 与签名；文本字幕/无签名时缺省） */
+  playbackUrl?: string;
   /** 外挂字幕文件名（embedded 为空） */
   fileName?: string;
   /** 展示用完整名称 */
@@ -149,7 +154,7 @@ export function buildEmbeddedSubtitleLabel(
   const fmt = subtitleFormatLabel(track.codec);
   let label = fmt ? `${parts.join(' · ')} · ${fmt}` : parts.join(' · ');
   if (track.isForced) label += ' · 强制';
-  if (track.bitmap) label += '（图片字幕，暂不支持）';
+  if (track.bitmap) label += '（图片字幕 · 烧录）';
   return label;
 }
 
@@ -194,13 +199,15 @@ export function buildAudioTrackItems(
 
 /** 把 ffprobe 的内嵌字幕流转成清单条目 */
 export function buildEmbeddedSubtitleItems(
-  streams: LibraryEmbeddedSubtitle[] | null | undefined
+  streams: LibraryEmbeddedSubtitle[] | null | undefined,
+  playbackUrlFor?: (streamIndex: number) => string | undefined
 ): LibrarySubtitleTrackItem[] {
   const list = Array.isArray(streams) ? streams : [];
   return list.map((s, i) => {
     const lang = resolveLanguageLabel(s.language);
     const fmt = normalizeSubtitleFormat(s.codec);
     const bitmap = Boolean(s.bitmap);
+    const playbackUrl = bitmap && playbackUrlFor ? playbackUrlFor(s.index) : undefined;
     return {
       id: embeddedSubtitleId(s.index),
       kind: 'embedded' as const,
@@ -212,7 +219,8 @@ export function buildEmbeddedSubtitleItems(
       isDefault: Boolean(s.isDefault),
       isForced: Boolean(s.isForced),
       bitmap,
-      supported: !bitmap,
+      supported: true,
+      ...(playbackUrl ? { playbackUrl } : {}),
       label: buildEmbeddedSubtitleLabel(s, i),
     };
   });

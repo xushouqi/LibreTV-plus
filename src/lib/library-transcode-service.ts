@@ -11,9 +11,11 @@ import {
   libraryMediaNeedsTranscode,
   libraryTranscodePlaylistUrl,
   pickTranscodeProfile,
+  TRANSCODE_BURN_PREROLL_SECONDS,
   transcodeSegmentCount,
   transcodeSegmentDuration,
   transcodeSegmentStart,
+  validateBurnSubtitleStream,
   type LibraryAudioTrack,
   type LibraryEmbeddedSubtitle,
   type LibraryMediaCodecs,
@@ -153,20 +155,32 @@ export function transcodeCacheKey(relPath: string): string {
  * 该相对路径对应的分片缓存目录（绝对路径）。
  * 音轨维度：`audioOrdinal > 0` 时放进 `<relHash>/a<ordinal>/` 子目录，
  * 第一路音轨（0）仍在 `<relHash>/` 根下（兼容历史缓存布局，不清理也不命中错）。
+ * 烧录维度：`burnSubStream >= 0` 时再进一层 `s<流索引>/` 子目录（如 `<relHash>/a1/s2/`），
+ * 同一音轨的不同字幕（以及不烧录的同音轨分片）互不覆盖。
  */
-export function transcodeFileDir(relPath: string, tmpDir?: string, audioOrdinal = 0): string {
-  const base = path.join(transcodeCacheDir(tmpDir), transcodeCacheKey(relPath));
-  return audioOrdinal > 0 ? path.join(base, `a${audioOrdinal}`) : base;
+export function transcodeFileDir(
+  relPath: string,
+  tmpDir?: string,
+  audioOrdinal = 0,
+  burnSubStream?: number
+): string {
+  let dir = path.join(transcodeCacheDir(tmpDir), transcodeCacheKey(relPath));
+  if (audioOrdinal > 0) dir = path.join(dir, `a${audioOrdinal}`);
+  if (typeof burnSubStream === 'number' && Number.isInteger(burnSubStream) && burnSubStream >= 0) {
+    dir = path.join(dir, `s${burnSubStream}`);
+  }
+  return dir;
 }
 
-/** 单分片产物文件路径（audioOrdinal > 0 时按音轨分目录，互不覆盖） */
+/** 单分片产物文件路径（按音轨 / 烧录字幕分目录，互不覆盖） */
 export function transcodeSegmentFile(
   relPath: string,
   seg: number,
   tmpDir?: string,
-  audioOrdinal = 0
+  audioOrdinal = 0,
+  burnSubStream?: number
 ): string {
-  return path.join(transcodeFileDir(relPath, tmpDir, audioOrdinal), `seg_${seg}.ts`);
+  return path.join(transcodeFileDir(relPath, tmpDir, audioOrdinal, burnSubStream), `seg_${seg}.ts`);
 }
 
 // —— ffprobe 探测 ——
@@ -473,6 +487,17 @@ function getTranscodeTimeoutMs(): number {
  *   段与段首尾相接，hls.js / ExoPlayer 的时间轴与播放列表 EXTINF 一致；
  * - `-map 0:v:0 -map 0:a:<audioOrdinal>? -sn -dn`：取第一路视频与**选中的音轨**
  *   （audioOrdinal 缺省 0 即第一路音频），丢弃字幕/数据轨（字幕由字幕接口单独提供）。
+ *
+ * 位图字幕硬烧录（burnSubStream >= 0，NAS 实测）：
+ * - 主输入（0）参数**完全不变**（`-ss T -t dur -i SRC` + `-output_ts_offset T`），
+ *   首帧 PTS 与不烧录时一模一样，段与段照常首尾相接；
+ * - 另起一路字幕输入（1）：`-ss start-preroll -t dur+preroll -i SRC`，只取其字幕流作
+ *   overlay 第二输入（`[1:<sub>]`，ffmpeg 自动按 sub2video 解码成 yuva420p 帧）；预滚是必须的——
+ *   直接 `-ss T` 时 PGS/VobSub 解码器拿不到完整显示集，跨段字幕会解成全透明空帧；
+ * - 字幕帧先用 `setpts=PTS-<preroll>/TB` 把时间轴拉回，再用 `scale2ref=w=iw:h=ih` 缩放到
+ *   base 尺寸（字幕帧是源分辨率，base 已按档位降到 1080/720，不缩放会被裁掉），
+ *   `overlay=eof_action=pass:shortest=0` 之后统一 `format=yuv420p`；
+ * - 无音轨时字幕输入也要 `-an`/`-sn`（用 `-map` 明确只取所需流即可，不依赖默认选流）。
  */
 export function buildTranscodeArgs(input: {
   absPath: string;
@@ -483,12 +508,20 @@ export function buildTranscodeArgs(input: {
   hasAudio: boolean;
   /** 选中的音频流序号（`-map 0:a:<audioOrdinal>`；缺省 0） */
   audioOrdinal?: number;
+  /** 硬烧进画面的位图字幕流索引（ffprobe 绝对流索引；缺省/负数表示不烧录） */
+  burnSubStream?: number;
+  /** 字幕输入预滚秒数（缺省 TRANSCODE_BURN_PREROLL_SECONDS） */
+  burnPrerollSeconds?: number;
 }): string[] {
   const { absPath, outFile, startSeconds, durationSeconds, profile, hasAudio } = input;
   const audioOrdinal =
     typeof input.audioOrdinal === 'number' && Number.isInteger(input.audioOrdinal) && input.audioOrdinal >= 0
       ? input.audioOrdinal
       : 0;
+  const burnSub =
+    typeof input.burnSubStream === 'number' && Number.isInteger(input.burnSubStream) && input.burnSubStream >= 0
+      ? input.burnSubStream
+      : -1;
   const args: string[] = [
     '-hide_banner',
     '-nostdin',
@@ -497,13 +530,40 @@ export function buildTranscodeArgs(input: {
     '-ss', startSeconds.toFixed(3),
     '-t', durationSeconds.toFixed(3),
     '-i', absPath,
-    '-map', '0:v:0',
   ];
+  if (burnSub >= 0) {
+    const preroll =
+      typeof input.burnPrerollSeconds === 'number' && input.burnPrerollSeconds >= 0
+        ? input.burnPrerollSeconds
+        : TRANSCODE_BURN_PREROLL_SECONDS;
+    const subStart = Math.max(0, startSeconds - preroll);
+    const realPreroll = startSeconds - subStart;
+    const subDuration = durationSeconds + realPreroll;
+    args.push(
+      '-ss', subStart.toFixed(3),
+      '-t', subDuration.toFixed(3),
+      '-i', absPath
+    );
+    args.push(
+      '-map', '[v]',
+      '-filter_complex',
+      `[0:v:0]scale=-2:'min(${profile.maxHeight},ih)':flags=bicubic,format=yuv420p[base];` +
+        `[1:${burnSub}]setpts=PTS-${realPreroll.toFixed(3)}/TB[sub];` +
+        `[base][sub]scale2ref=w=iw:h=ih:flags=bilinear[bs][ss];` +
+        `[bs][ss]overlay=eof_action=pass:shortest=0,format=yuv420p[v]`
+    );
+  } else {
+    args.push('-map', '0:v:0');
+  }
   if (hasAudio) args.push('-map', `0:a:${audioOrdinal}?`);
+  if (burnSub >= 0) {
+    // 字幕流已在 filter_complex 内消费，显式 -map 下不会自动选流；仅丢数据轨
+    args.push('-dn');
+  } else {
+    args.push('-sn', '-dn');
+    args.push('-vf', `scale=-2:'min(${profile.maxHeight},ih)':flags=bicubic,format=yuv420p`);
+  }
   args.push(
-    '-sn',
-    '-dn',
-    '-vf', `scale=-2:'min(${profile.maxHeight},ih)':flags=bicubic,format=yuv420p`,
     '-c:v', 'libx264',
     '-preset', profile.preset,
     '-crf', String(profile.crf),
@@ -633,21 +693,29 @@ async function sweepCacheIfNeeded(): Promise<void> {
  * 确保第 seg 个分片已生成（不存在则转码）。同一分片并发请求合并为一次转码。
  * audioOrdinal：选中的音轨序号（缺省 0 = 第一路音频）；>0 时产物落在独立音轨子目录，
  * 转码参数 `-map 0:a:<ordinal>` 只取该音轨。
+ * burnSubStream：要硬烧进画面的位图字幕流索引（ffprobe 绝对流索引，可为 undefined）；
+ * 带此参数时产物落在 `s<流索引>/` 子目录（互不覆盖），且会校验该流确实是位图字幕
+ * （不存在/非位图分别抛出「字幕流超出范围」「该字幕流不是图片字幕」）。
  * 返回分片文件绝对路径；失败抛出带原因的错误。
  */
 export async function ensureTranscodeSegment(
   relPath: string,
   seg: number,
-  audioOrdinal = 0
+  audioOrdinal = 0,
+  burnSubStream?: number
 ): Promise<string> {
   const audio =
     typeof audioOrdinal === 'number' && Number.isInteger(audioOrdinal) && audioOrdinal >= 0
       ? audioOrdinal
       : 0;
+  const burn =
+    typeof burnSubStream === 'number' && Number.isInteger(burnSubStream) && burnSubStream >= 0
+      ? burnSubStream
+      : undefined;
   const cfg = getLibraryConfig();
   const absPath = resolveInsideRoot(cfg.root, relPath);
-  const outDir = transcodeFileDir(relPath, undefined, audio);
-  const outFile = transcodeSegmentFile(relPath, seg, undefined, audio);
+  const outDir = transcodeFileDir(relPath, undefined, audio, burn);
+  const outFile = transcodeSegmentFile(relPath, seg, undefined, audio, burn);
   touchFile(relPath);
 
   // 已有产物：直接复用（同时刷新 mtime 供磁盘清理按最久未访问淘汰）
@@ -661,7 +729,7 @@ export async function ensureTranscodeSegment(
   const state = getState();
   const f = state.files.get(relPath) ?? { lastAccessAt: Date.now(), inflight: new Map() };
   if (!state.files.has(relPath)) state.files.set(relPath, f);
-  const inflightKey = `${audio}:${seg}`;
+  const inflightKey = `${audio}:${burn === undefined ? '' : `s${burn}`}:${seg}`;
   const pending = f.inflight.get(inflightKey);
   if (pending) {
     await pending;
@@ -675,6 +743,12 @@ export async function ensureTranscodeSegment(
     const codecs = await probeLibraryMedia(relPath);
     if (!codecs?.durationSeconds || codecs.durationSeconds <= 0) {
       throw new Error('无法探测媒体时长，不能转码');
+    }
+    if (burn !== undefined) {
+      const check = validateBurnSubtitleStream(codecs, burn);
+      if (!check.ok) {
+        throw new Error(check.code === 'subtitle-not-found' ? '字幕流超出范围' : '该字幕流不是图片字幕');
+      }
     }
     const fps = codecs.fps;
     const segSeconds = getTranscodeSegmentSeconds();
@@ -700,6 +774,7 @@ export async function ensureTranscodeSegment(
         profile,
         hasAudio,
         audioOrdinal: audio,
+        burnSubStream: burn,
       });
       const res = await runProcess(ffmpegBin(), args, { timeoutMs: getTranscodeTimeoutMs() });
       const st = await fsp.stat(tmpFile).catch(() => null);
@@ -814,6 +889,7 @@ export async function buildSignedPlaylistForPath(input: {
   sig: string;
   segmentSeconds?: number;
   audioOrdinal?: number;
+  burnSubStream?: number;
 }): Promise<string | null> {
   const codecs = await probeLibraryMedia(input.relPath);
   if (!codecs?.durationSeconds || codecs.durationSeconds <= 0) return null;
@@ -826,6 +902,7 @@ export async function buildSignedPlaylistForPath(input: {
     sig: input.sig,
     segmentSeconds: input.segmentSeconds,
     audioOrdinal: input.audioOrdinal,
+    burnSubStream: input.burnSubStream,
   });
 }
 

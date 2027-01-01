@@ -3,7 +3,11 @@ import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
 import { isLibraryEnabled } from '@/lib/library-config';
 import { verifyLibraryFileSignature } from '@/lib/library-sign';
-import { parseTranscodeAudioParam, parseTranscodeSegment } from '@/lib/library-transcode';
+import {
+  parseTranscodeAudioParam,
+  parseTranscodeSegment,
+  parseTranscodeSubParam,
+} from '@/lib/library-transcode';
 import {
   ensureTranscodeSegment,
   resolveLibraryVideoPath,
@@ -51,17 +55,28 @@ async function handleSegment(req: Request, headOnly: boolean): Promise<Response>
     return jsonError('非法的音轨序号 audio', 400);
   }
 
+  // sub 参数可缺省（不烧录）；带了就必须是合法非负整数（位图字幕流索引）
+  const rawSub = url.searchParams.get('sub');
+  const burnSub = parseTranscodeSubParam(rawSub);
+  if (rawSub !== null && burnSub === null) {
+    return jsonError('非法的字幕流索引 sub', 400);
+  }
+
   // 先确认源文件存在（错误信息更明确；ensureTranscodeSegment 内部也会再读一次）
   const srcStat = await fsp.stat(target.absPath).catch(() => null);
   if (!srcStat?.isFile()) return jsonError('媒体库文件不存在（可能已被删除或移动）', 404);
 
   let outFile: string;
   try {
-    outFile = await ensureTranscodeSegment(target.relPath, seg, audioOrdinal ?? 0);
+    outFile =
+      burnSub === null
+        ? await ensureTranscodeSegment(target.relPath, seg, audioOrdinal ?? 0)
+        : await ensureTranscodeSegment(target.relPath, seg, audioOrdinal ?? 0, burnSub);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '转码失败';
-    // 分片号/音轨号越界 → 404；其它失败（转码超时/无时长等）→ 500
+    // 分片号/音轨号/字幕流越界 → 404；其它失败（转码超时/无时长等）→ 500
     if (msg.includes('超出范围')) return jsonError(msg, 404);
+    if (msg.includes('不是图片字幕')) return jsonError(msg, 400);
     if (msg.includes('探测') || msg.includes('时长')) return jsonError(msg, 500);
     return jsonError(msg, 502);
   }

@@ -90,3 +90,22 @@ describe('媒体库播放器 · 音轨切换与清单刷新', () => {
     expect(src).toContain('audioOrdinalFromUrl(');
   });
 });
+
+describe('媒体库播放器 · 位图字幕硬烧录（2.25.31）', () => {
+  it('位图字幕切换带 sub 参数的转码地址并重建播放链路', () => {
+    expect(src).toContain('burnSubtitleStreamOf(item)');
+    expect(src).toContain('withBurnSubStreamInUrl(current, stream)');
+    expect(src).toContain('burnSubStreamRef.current = stream');
+    expect(src).toContain('switchBurnSubStream(');
+    expect(src).toContain('currentMediaUrlRef.current = nextUrl');
+  });
+
+  it('烧录期间切音轨保留 sub 参数、按地址对齐选择、偏移项隐藏', () => {
+    expect(src).toContain('withBurnSubStreamInUrl(nextUrl, burnSubStreamRef.current)');
+    expect(src).toContain('alignSubtitleSelectionWithUrl(subtitles, subtitleIdRef.current, mediaUrl)');
+    expect(src).toContain('burnSubStreamRef.current === null');
+    // 烧录时不叠加文本字幕轨（切回文本字幕时再挂）
+    expect(src).toContain('void attachTextSubtitle(id, label)');
+    expect(src).toContain('该字幕暂不支持');
+  });
+});

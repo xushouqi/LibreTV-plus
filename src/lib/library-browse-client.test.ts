@@ -7,6 +7,7 @@ import {
   describeEpisodeNumbers,
   filterLibraryBrowseItems,
   findLibraryBrowseItemByEpisodeUrl,
+  groupLibraryEpisodesBySeason,
   formatEpisodeDuration,
   formatLibrarySize,
   isLibraryLocalPosterUrl,
@@ -15,6 +16,7 @@ import {
   normalizeLibraryBrowseResponse,
   normalizeSubscriptionTitle,
   resolveLibraryEpisodeIndex,
+  shouldShowSeasonGroups,
   sortLibraryBrowseItems,
   type LibraryBrowseFilterKind,
 } from './library-browse-client';
@@ -356,5 +358,86 @@ describe('normalizeLibraryBrowseResponse', () => {
     expect(r.items[0]).toMatchObject({ actors: [], genres: [], episodes: [], size: 0 });
 
     expect(normalizeLibraryBrowseResponse(null)).toEqual({ enabled: false, items: [], scannedAt: 0 });
+  });
+});
+
+
+describe('groupLibraryEpisodesBySeason（多季分组）', () => {
+  const ep = (season: number, episode: number, seasonDir?: string) => ({
+    episode,
+    season,
+    url: `/api/library/file?path=s${season}e${episode}`,
+    outputPath: `tv/x/s${season}e${episode}.mp4`,
+    size: 10,
+    ...(seasonDir !== undefined ? { seasonDir } : {}),
+  });
+
+  it('按季升序分组、组标题用季目录名、组内保留全局下标', () => {
+    const episodes = [
+      ep(1, 2, '老友记第1季'),
+      ep(1, 1, '老友记第1季'),
+      ep(2, 2, '老友记第2季'),
+      ep(2, 1, '老友记第2季'),
+    ];
+    const groups = groupLibraryEpisodesBySeason(episodes);
+    expect(groups.map((g) => g.key)).toEqual([1, 2]);
+    expect(groups.map((g) => g.title)).toEqual(['老友记第1季', '老友记第2季']);
+    expect(groups[0].episodes.map((x) => x.index)).toEqual([0, 1]);
+    expect(groups[1].episodes.map((x) => x.index)).toEqual([2, 3]);
+    // 全局下标回指原始 episodes 数组，选集/播放定位不变
+    expect(groups[1].episodes[0].index).toBe(2);
+    expect(episodes[groups[1].episodes[0].index].episode).toBe(2);
+    expect(shouldShowSeasonGroups(groups)).toBe(true);
+  });
+
+  it('输入无序时仍按季号升序分组；组内保持传入顺序', () => {
+    const episodes = [ep(3, 1, 'S03'), ep(1, 1, 'S01'), ep(2, 1, 'S02'), ep(1, 2, 'S01')];
+    const groups = groupLibraryEpisodesBySeason(episodes);
+    expect(groups.map((g) => g.title)).toEqual(['S01', 'S02', 'S03']);
+    expect(groups[0].episodes.map((x) => x.ep)).toMatchObject([{ episode: 1 }, { episode: 2 }]);
+    expect(groups[0].episodes.map((x) => x.index)).toEqual([1, 3]);
+  });
+
+  it('缺失季目录名回退「第 N 季」；同季多个目录名取最短', () => {
+    const groups = groupLibraryEpisodesBySeason([
+      ep(1, 1),
+      ep(1, 2, '生活大爆炸 第一季[全17集][中文字幕].The.Big.Bang.Theory.2007'),
+      ep(1, 3, '生活大爆炸第01季'),
+      ep(2, 1),
+    ]);
+    expect(groups[0].title).toBe('生活大爆炸第01季');
+    const noDir = ep(2, 1);
+    delete (noDir as { seasonDir?: string }).seasonDir;
+    expect(groupLibraryEpisodesBySeason([noDir])[0].title).toBe('第 2 季');
+  });
+
+  it('单季时 shouldShowSeasonGroups 返回 false（仍平铺）', () => {
+    const groups = groupLibraryEpisodesBySeason([ep(1, 1, 'Season 01'), ep(1, 2, 'Season 01')]);
+    expect(groups).toHaveLength(1);
+    expect(shouldShowSeasonGroups(groups)).toBe(false);
+    expect(groupLibraryEpisodesBySeason([])).toEqual([]);
+  });
+
+  it('normalizeLibraryBrowseResponse：seasonDir 去空白保留、空串剔除', () => {
+    const r = normalizeLibraryBrowseResponse({
+      enabled: true,
+      items: [
+        {
+          id: 'tv:x',
+          kind: 'tv',
+          title: 'x',
+          episodes: [
+            { episode: 1, season: 1, seasonDir: ' 老友记第1季 ', url: 'u1', outputPath: 'p1', size: 1 },
+            { episode: 2, season: 1, seasonDir: '   ', url: 'u2', outputPath: 'p2', size: 1 },
+            { episode: 3, season: 1, url: 'u3', outputPath: 'p3', size: 1 },
+          ],
+        },
+      ],
+      scannedAt: 1,
+    });
+    const eps = r.items[0].episodes;
+    expect(eps[0].seasonDir).toBe('老友记第1季');
+    expect('seasonDir' in eps[1]).toBe(false);
+    expect('seasonDir' in eps[2]).toBe(false);
   });
 });

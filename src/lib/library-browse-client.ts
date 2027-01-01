@@ -8,6 +8,7 @@
  */
 
 import type {
+  LibraryBrowseEpisode,
   LibraryBrowseItem,
   LibraryBrowseResponse,
   LibraryKind,
@@ -136,6 +137,52 @@ export function describeEpisodeNumbers(numbers: number[]): string {
 /** 集号按钮标签：有单集标题只显示集号（详情/悬停展示标题） */
 export function episodeButtonLabel(episode: { episode: number; title?: string }): string {
   return String(episode.episode);
+}
+
+/** 分季分组结果：一季一组，episodes 内保留该季在原始列表中的全局下标（index） */
+export interface LibrarySeasonGroup {
+  /** 分组键（season 数字） */
+  key: number;
+  /** 季标题：优先季子目录原名（Season1 / 老友记第1季 / SE01…），缺失时回退「第 N 季」 */
+  title: string;
+  /** 该季各集（index 为在原始 episodes 数组里的下标，用于播放/缓存/删除） */
+  episodes: Array<{ ep: LibraryBrowseEpisode; index: number }>;
+}
+
+/**
+ * 剧集按季分组（20270101）：按 season 升序分组，每组标题优先用季子目录原名（seasonDir），
+ * 缺失时用「第 N 季」；组内保持传入顺序（调用方已按集号排序）。
+ * - 电影（season=0 或只有一集且无季目录）整条仍返回一组，调用方判断单季时可不渲染标题；
+ * - 倒序排列由调用方对 groups 与组内 episodes 再反转（全局下标不变）。
+ */
+export function groupLibraryEpisodesBySeason(
+  episodes: Array<LibraryBrowseEpisode | undefined | null> | null | undefined
+): LibrarySeasonGroup[] {
+  const list = Array.isArray(episodes) ? episodes : [];
+  const bySeason = new Map<number, LibrarySeasonGroup>();
+  list.forEach((ep, index) => {
+    if (!ep) return;
+    const season = Number.isFinite(ep.season) ? ep.season : 1;
+    let grp = bySeason.get(season);
+    if (!grp) {
+      grp = { key: season, title: '', episodes: [] };
+      bySeason.set(season, grp);
+    }
+    grp.episodes.push({ ep, index });
+    const dir = (ep.seasonDir || '').trim();
+    // 同一季多个季目录名时取最短的（信息量最少的短名，如「生活大爆炸第01季」）
+    if (dir && (!grp.title || dir.length < grp.title.length)) grp.title = dir;
+  });
+  const groups = Array.from(bySeason.values()).sort((a, b) => a.key - b.key);
+  for (const g of groups) {
+    if (!g.title) g.title = g.key > 0 ? `第 ${g.key} 季` : '';
+  }
+  return groups;
+}
+
+/** 是否值得显示分季标题：仅多季时显示；单季仍平铺（与旧界面一致） */
+export function shouldShowSeasonGroups(groups: LibrarySeasonGroup[]): boolean {
+  return groups.length > 1;
 }
 
 /** 将秒数格式化为「1小时23分」/「23分」/「45秒」；未知返回 undefined */
@@ -290,7 +337,17 @@ export function normalizeLibraryBrowseResponse(raw: unknown): LibraryBrowseRespo
       ...it,
       actors: Array.isArray(it.actors) ? it.actors : [],
       genres: Array.isArray(it.genres) ? it.genres : [],
-      episodes: Array.isArray(it.episodes) ? it.episodes : [],
+      episodes: Array.isArray(it.episodes)
+        ? it.episodes.map((ep) => {
+            const raw = ep as LibraryBrowseEpisode & { seasonDir?: unknown };
+            if (typeof raw?.seasonDir !== 'string' || !raw.seasonDir.trim()) {
+              const { seasonDir: _ignored, ...rest } = raw;
+              void _ignored;
+              return rest;
+            }
+            return { ...raw, seasonDir: raw.seasonDir.trim() };
+          })
+        : [],
       size: typeof it.size === 'number' ? it.size : 0,
     })),
     scannedAt: typeof r.scannedAt === 'number' ? r.scannedAt : 0,

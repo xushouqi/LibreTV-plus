@@ -591,3 +591,74 @@ describe('buildLibraryBrowse', () => {
     expect(res.items.map((i) => i.title)).toEqual(['新片', '旧片']);
   });
 });
+
+describe('多季分组数据（20270101）：seasonDir 透传 / 推导 / 同季多目录取最短', () => {
+  it('季目录名优先取索引值；索引缺失时从 outputPath 推导；同季多目录名取最短统一', async () => {
+    const entries: LibraryIndexEntry[] = [
+      // 老友记：索引已带 seasonDir
+      entry({
+        kind: 'tv',
+        showName: '老友记.Friends',
+        showDir: 'tv/老友记.Friends',
+        baseName: '老友记.Friends',
+        season: 1,
+        episode: 1,
+        seasonDir: '老友记第1季',
+        outputPath: 'tv/老友记.Friends/老友记第1季/老友记.friends.s01e01.mp4',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '老友记.Friends',
+        showDir: 'tv/老友记.Friends',
+        baseName: '老友记.Friends',
+        season: 2,
+        episode: 1,
+        seasonDir: '老友记第2季',
+        outputPath: 'tv/老友记.Friends/老友记第2季/老友记.friends.s02e01.mp4',
+      }),
+      // 生活大爆炸：同季两个目录名（短名 + 长名），应统一成最短的短名
+      entry({
+        kind: 'tv',
+        showName: '生活大爆炸',
+        showDir: 'tv/生活大爆炸',
+        baseName: '生活大爆炸',
+        season: 1,
+        episode: 1,
+        seasonDir: '生活大爆炸第01季',
+        outputPath: 'tv/生活大爆炸/生活大爆炸第01季/The.Big.Bang.Theory.S01E01.mkv',
+      }),
+      entry({
+        kind: 'tv',
+        showName: '生活大爆炸',
+        showDir: 'tv/生活大爆炸',
+        baseName: '生活大爆炸',
+        season: 1,
+        episode: 2,
+        seasonDir: '生活大爆炸 第一季[全17集][中文字幕].The.Big.Bang.Theory.2007.1080p.BluRay.x265.AC3-BitsTV',
+        outputPath:
+          'tv/生活大爆炸/生活大爆炸 第一季[全17集][中文字幕].The.Big.Bang.Theory.2007.1080p.BluRay.x265.AC3-BitsTV/The.Big.Bang.Theory.S01E02.mkv',
+      }),
+      // 索引未带 seasonDir 时从 outputPath 的季目录段推导（旧索引/手工条目兼容）
+      entry({
+        kind: 'tv',
+        showName: '太空堡垒 (1985)',
+        showDir: 'tv/太空堡垒 (1985)',
+        baseName: '太空堡垒',
+        season: 1,
+        episode: 1,
+        outputPath: 'tv/太空堡垒 (1985)/season 1/[01]诱敌深入.mkv',
+      }),
+    ];
+    const res = await buildLibraryBrowse({ tasks: [], entries, posters: [], resolveAbs, readNfo });
+    const friends = res.items.find((i) => i.title === '老友记.Friends')!;
+    expect(friends.episodes.map((e) => e.seasonDir)).toEqual(['老友记第1季', '老友记第2季']);
+
+    const tbbt = res.items.find((i) => i.title === '生活大爆炸')!;
+    const s1 = tbbt.episodes.filter((e) => e.season === 1);
+    expect(s1).toHaveLength(2);
+    expect(s1.map((e) => e.seasonDir)).toEqual(['生活大爆炸第01季', '生活大爆炸第01季']);
+
+    const sb = res.items.find((i) => i.title === '太空堡垒')!;
+    expect(sb.episodes[0].seasonDir).toBe('season 1');
+  });
+});

@@ -255,6 +255,12 @@ export interface LibraryBrowseEpisode {
   episode: number;
   /** 季号（1 起；电影为 0） */
   season: number;
+  /**
+   * 所属季子目录名（保留目录原名，如 Season1 / 老友记第1季 / SE01 / 假如 S02），
+   * 剧集页面按季分组时用作分组标题；文件直接放在剧根目录/电影时缺省。
+   * 同一季有多个命名目录时取最短的那个（展示用）。
+   */
+  seasonDir?: string;
   /** 直接可播放地址（/api/library/file?path=...） */
   url: string;
   /** 相对 LIBRARY_ROOT 的路径 */

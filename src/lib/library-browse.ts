@@ -6,7 +6,7 @@
  *   - 剧集/综艺：按「类型 + 剧名目录」聚合，每集一条 episode（集号可缺号）。
  */
 
-import { baseNameOfShowDir, type LibraryIndexEntry } from './library-index';
+import { baseNameOfShowDir, parseSeasonDirName, type LibraryIndexEntry } from './library-index';
 import { isCollectionShowDirName, isLibraryPosterFileName, isSeasonOrEditionDirName, isStemPosterFileName, resolveLibraryShowRoot } from './library-file';
 import { libraryFileUrl, libraryPosterUrl } from './library-match';
 import { parseMovieFileName, resolveMovieFolder } from './library-movie-title';
@@ -458,6 +458,18 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       episodic.set(groupKey, group);
     }
 
+    // 季子目录名：优先用索引记录的 seasonDir；旧索引/任务回填条目没有时，从文件路径相对剧根
+    // 推导（tv/<剧>/<季目录>/… 或 tv/<合集>/<剧>/<季目录>/…）。
+    const derivedSeasonDir = (() => {
+      if (e.seasonDir) return e.seasonDir;
+      const rootPrefix = `${dir}/`;
+      const normOut = e.outputPath.replace(/\\/g, '/');
+      if (!normOut.toLowerCase().startsWith(rootPrefix.toLowerCase())) return undefined;
+      const segs = normOut.slice(rootPrefix.length).split('/');
+      segs.pop(); // 去掉文件名
+      const hit = segs.map((s) => parseSeasonDirName(s)).find(Boolean);
+      return hit?.dirName;
+    })();
     const episode: LibraryBrowseEpisode = {
       episode: e.episode || 1,
       season: e.season || 1,
@@ -466,6 +478,7 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
       title: task?.episodeTitle || undefined,
       size: e.size,
       durationSeconds: task?.durationSeconds,
+      seasonDir: derivedSeasonDir,
     };
     const sameEpisode = group.episodes.some(
       (x) => x.season === episode.season && x.episode === episode.episode
@@ -479,6 +492,18 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
   const showItems: LibraryBrowseItem[] = [];
   for (const g of episodic.values()) {
     g.episodes.sort((a, b) => a.season - b.season || a.episode - b.episode);
+    // 同一季有多个季目录（如 生活大爆炸：短名「生活大爆炸第01季」+ 长名「生活大爆炸 第一季[全17集]…」，
+    // 去重后只保留先到的一条）：季标题取该季最短的那个目录名，避免拼接满屏压制信息的长目录名。
+    const seasonDirOf = new Map<number, string>();
+    for (const ep of g.episodes) {
+      if (!ep.seasonDir) continue;
+      const prev = seasonDirOf.get(ep.season);
+      if (!prev || ep.seasonDir.length < prev.length) seasonDirOf.set(ep.season, ep.seasonDir);
+    }
+    for (const ep of g.episodes) {
+      const best = seasonDirOf.get(ep.season);
+      if (best && best !== ep.seasonDir) ep.seasonDir = best;
+    }
     const { dir: _dir, ...rest } = g;
     void _dir;
     showItems.push(rest);

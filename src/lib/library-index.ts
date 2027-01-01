@@ -27,8 +27,10 @@ import type { LibraryKind } from './library-types';
  * 人工整理的目录也要能用：
  *   - movies 允许递归子目录（合集目录如 `movies/漫威宇宙电影系列合集/第1阶段 无限传奇/01.钢铁侠.mp4`），
  *     也允许直接放在 movies 根目录的散文件；
- *   - 剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`），只要 mp4 文件名里带 SxxExx 就能识别季集
- *     （没有 Season NN 时季号取文件名里的）；
+ *   - 剧集/综艺目录下允许任意层子目录（如 `tv/安娜/8集版/`）；季集识别见 parseEpisodeOfFile：
+ *     标准 SxxExx、点分 S01.01/SE01.01、E01、带季目录的 [01] 与纯数字 01.mp4 均可识别，
+ *     花絮/预告/广告跳过。多季剧的季目录名（Season1 / 老友记第1季 / SE01 / 琅琊榜2.风起长林…）
+ *     由 parseSeasonDirName 识别并记入 seasonDir，供剧集页面按季分组展示（20270101）；
  *   - 剧集/综艺的「合集目录」（如 `tv/漫威宇宙系列剧集合集/` 下每个子目录各是一部不同的剧）：
  *     顶层目录是合集名时，一级子目录各算一部独立的剧（showName / showDir 指向子目录），
  *     不再把合集下所有剧的集数混成一部剧互相覆盖。分季目录（Season 01 / 第1季 / 洛基 S01）
@@ -50,6 +52,12 @@ export interface LibraryIndexEntry {
   season: number;
   /** 集号（电影为 0） */
   episode: number;
+  /**
+   * 剧集/综艺：所属季子目录名（相对剧根目录的季目录段，保留目录原名，如 Season1 / 老友记第1季 /
+   * SE01 / 假如 S02 / 冰与火之歌S01.…）。文件直接放在剧根目录时缺省。
+   * 展示层按季分组时用做季标题（20270101）。
+   */
+  seasonDir?: string;
   /** 相对 LIBRARY_ROOT 的文件路径 */
   outputPath: string;
   /** 文件大小（字节） */
@@ -80,6 +88,139 @@ const TTL_MS = 15_000;
 const EPISODE_RE = /S(\d{1,3})E(\d{1,4})/i;
 /** 剧集结构被挪进 movies 时的分季子目录名（Season 01 / S01 / 第1季） */
 const SEASON_SUBDIR_RE = /^(?:Season\s*\d{1,3}|S\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)$/i;
+const CN_DIGITS: Record<string, number> = {
+  零: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+function cnNumberToInt(text: string): number | null {
+  if (/^\d+$/.test(text)) return Number(text);
+  if (!text) return null;
+  if (text.length === 1) return CN_DIGITS[text] ?? null;
+  // 十一 / 十二 … 十九 / 二十 / 二十一 …
+  const ten = text.indexOf('十');
+  if (ten >= 0) {
+    const left = text.slice(0, ten);
+    const right = text.slice(ten + 1);
+    const tens = left ? (CN_DIGITS[left] ?? 0) : 1;
+    const ones = right ? (CN_DIGITS[right] ?? 0) : 0;
+    return tens * 10 + ones;
+  }
+  return null;
+}
+
+/**
+ * 季子目录名识别（决定「相对剧根的哪一层目录是季目录」并取出季号）：
+ *   Season 1 / Season1 / SE01 / S03 / S1-S7 / 老友记第1季 / 第1季 / 假如 S02 /
+ *   冰与火之歌S01.权力的游戏… / 琅琊榜2.风起长林 / season 1（小写带空格）
+ * 只认目录名里显式的季标记；Extras 花絮目录、8集版、年份目录不算季目录。
+ * 返回 { season, dirName }（dirName 保留目录原名，展示层直接用作季标题）。
+ */
+const SEASON_DIR_NUMBER_RE =
+  /^(?:season\s*(\d{1,3})|se\s*(\d{1,3})|s(\d{1,2})(?:\s*[-~]\s*s?\d{1,2})?(?=[\s.．_\-]|$)|第\s*([0-9一二三四五六七八九十]+)\s*季)$/i;
+const SEASON_DIR_PREFIXED_S_RE = /(?:^|[^a-z0-9])s(\d{1,2})(?=[\s.．_\-]|$)/i;
+const SEASON_DIR_CN_RE = /第\s*([0-9一二三四五六七八九十]+)\s*季/;
+const SEASON_DIR_LEADING_NUM_RE = /^[^\d]{1,20}?(\d{1,2})(?=\s*[.．_\-、\s]|$)/;
+
+export function parseSeasonDirName(name: string): { season: number; dirName: string } | null {
+  const dirName = (name || '').trim();
+  if (!dirName) return null;
+  // 花絮 / 版本目录不是季目录
+  if (/extras?\b|花絮|特辑|幕后|纪录片|预告/i.test(dirName)) return null;
+  const direct = SEASON_DIR_NUMBER_RE.exec(dirName);
+  if (direct) {
+    const raw = direct[1] || direct[2] || direct[3] || direct[4] || '';
+    const n = Number(raw) || cnNumberToInt(raw) || 0;
+    if (n > 0) return { season: n, dirName };
+  }
+  // 「假如 S02」「冰与火之歌S01」「小谢尔顿 S1」
+  const prefixed = SEASON_DIR_PREFIXED_S_RE.exec(dirName);
+  if (prefixed) {
+    const raw = prefixed[1] || prefixed[2] || '';
+    const n = Number(raw) || 0;
+    if (n > 0) return { season: n, dirName };
+  }
+  // 「老友记第1季」「琅琊榜 第二季」
+  const cn = SEASON_DIR_CN_RE.exec(dirName);
+  if (cn) {
+    const n = Number(cn[1]) || cnNumberToInt(cn[1]) || 0;
+    if (n > 0) return { season: n, dirName };
+  }
+  // 「琅琊榜2.风起长林」「某剧 2.副标题」：片名后紧跟数字 + 分隔符
+  const leading = SEASON_DIR_LEADING_NUM_RE.exec(dirName);
+  if (leading) {
+    const n = Number(leading[1]) || 0;
+    if (n > 0 && n <= 50) return { season: n, dirName };
+  }
+  return null;
+}
+
+/**
+ * 解析文件名里的季集（20270101 扩展，覆盖人工整理的常见命名）：
+ *   - 标准 S01E01 / S1E01（优先）；
+ *   - S01.01 / SE01.01 / S3.01 / S01 01 / S01-01（季号 + 分隔符 + 集号）；
+ *   - 仅有 E01 / EP01（集号，季号由季目录提供）；
+ *   - 带季目录时：[01]诱敌深入 / 01.mp4 这类纯数字集号。
+ * 非正片（花絮 Extras / 广告）返回 null。
+ */
+const EPISODE_STANDARD_RE = /S(\d{1,3})E(\d{1,4})/i;
+const EPISODE_SEASON_DOT_RE = /(?:^|[^a-z0-9])S(?:E)?(\d{1,2})[\s._-]+(?:E)?(\d{1,3})(?=$|[^0-9a-z])/i;
+const EPISODE_E_ONLY_RE = /(?:^|[^a-z0-9])(?:EP?|Episode)[\s._-]*(\d{1,4})(?=$|[^0-9])/i;
+const EPISODE_BRACKET_NUM_RE = /^\s*[\[【(（](\d{1,3})[\]】)）]/;
+const EPISODE_PURE_NUM_RE = /^(\d{1,3})\.(?:mp4|mkv|avi|mov|m4v|webm|ts)$/i;
+
+/** 花絮/预告/广告等非正片文件：不登记为集 */
+export function isLibrarySpecialFileName(fileName: string): boolean {
+  if (/(?:[Ss]\d{1,2}|[Ss]eason\s*\d{1,3})[.\s_-]*Extras?\b/i.test(fileName)) return true;
+  if (/extras?\b|gag\s*reel|unaired|trailer|teaser|featurette|making[.\s_-]+of|花絮|预告|特辑|采访|幕后/i.test(fileName)) {
+    return true;
+  }
+  // 广告文件名（含「更多高清剧集下载」等推广字样）
+  if (/更多高清|下载更多|高清剧集/.test(fileName)) return true;
+  return false;
+}
+
+/**
+ * 从相对剧根的目录路径里找出季目录名（多季目录时只认同季的那个；单层目录兜底）。
+ * 返回目录原名，识别不了返回 undefined。
+ */
+export function seasonDirOfFile(relDir: string, season: number, fileHasSeason: boolean): string | undefined {
+  const segs = relDir.split('/').filter(Boolean);
+  const infos = segs
+    .map((seg) => parseSeasonDirName(seg))
+    .filter((x): x is { season: number; dirName: string } => x !== null);
+  const exact = infos.find((x) => x.season === season);
+  if (exact) return exact.dirName;
+  // 文件名没写季号、只有一个季目录段（如 老友记第1季/老友记.s01e01.mp4 已带季号则走 exact；
+  // 这里处理 [01]诱敌深入 这类文件名无季号的）：单层季目录直接采用
+  if (!fileHasSeason && infos.length === 1) return infos[0].dirName;
+  return undefined;
+}
+
+export function parseEpisodeOfFile(
+  fileName: string,
+  seasonHint: number | null
+): { season: number; episode: number } | null {
+  if (isLibrarySpecialFileName(fileName)) return null;
+  const std = EPISODE_STANDARD_RE.exec(fileName);
+  if (std) {
+    return { season: Number(std[1]) || seasonHint || 1, episode: Number(std[2]) || 0 };
+  }
+  const dot = EPISODE_SEASON_DOT_RE.exec(fileName);
+  if (dot) {
+    return { season: Number(dot[1]) || seasonHint || 1, episode: Number(dot[2]) || 0 };
+  }
+  const eOnly = EPISODE_E_ONLY_RE.exec(fileName);
+  if (eOnly) return { season: seasonHint || 1, episode: Number(eOnly[1]) || 0 };
+  // 纯数字 / [01] 集号：[01] 需要季目录（太空堡垒 [01]诱敌深入.mkv）；
+  // 纯数字 01.mp4 允许直接放在剧根（琅琊榜/黎明之前 这类单季剧，按第 1 季归）
+  if (seasonHint) {
+    const bracket = EPISODE_BRACKET_NUM_RE.exec(fileName);
+    if (bracket) return { season: seasonHint, episode: Number(bracket[1]) || 0 };
+  }
+  const pure = EPISODE_PURE_NUM_RE.exec(fileName);
+  if (pure) return { season: seasonHint || 1, episode: Number(pure[1]) || 0 };
+  return null;
+}
 /** movies 递归深度上限（避免深目录拖慢扫描） */
 const MOVIES_MAX_DEPTH = 4;
 /** tv/variety 剧名目录内递归深度上限 */
@@ -243,22 +384,28 @@ async function scanLibrary(root: string): Promise<LibraryIndexSnapshot> {
     files: RawEpFile[]
   ): Promise<void> => {
     for (const f of files) {
-      const epMatch = EPISODE_RE.exec(f.name);
-      if (!epMatch) continue;
+      // 相对剧根的季目录（可能多层，如 剧名/Season 1/8集版；取第一个像季的目录段）
+      const dirSegs = f.relDir.split('/').filter(Boolean);
+      const firstSeasonSeg = dirSegs
+        .map((seg) => parseSeasonDirName(seg))
+        .find((x): x is { season: number; dirName: string } => x !== null);
+      const parsedEp = parseEpisodeOfFile(f.name, firstSeasonSeg ? firstSeasonSeg.season : null);
+      if (!parsedEp) continue;
       const stat = await fsp.stat(f.abs).catch(() => null);
       if (!stat?.isFile()) continue;
-      // 季号优先取文件名（S01E01），其次取子目录名里的 Season NN
-      const seasonFromDir = f.relDir
-        .split('/')
-        .map((seg) => /^Season\s*(\d{1,3})$/i.exec(seg))
-        .find(Boolean);
+      const season = parsedEp.season || 1;
+      // 季子目录名：与集季号一致的目录段优先（剧/Season1/S01E01.mp4 → Season1）；
+      // 文件名无季号时用唯一的季目录段（season 1/[01]诱敌深入.mkv）；矛盾时不记。
+      const fileHasSeason = EPISODE_STANDARD_RE.test(f.name) || EPISODE_SEASON_DOT_RE.test(f.name);
+      const seasonDir = seasonDirOfFile(f.relDir, season, fileHasSeason);
       entries.push({
         kind,
         showName,
         showDir: showRel,
         baseName: baseNameOfShowDir(showName),
-        season: Number(epMatch[1]) || (seasonFromDir ? Number(seasonFromDir[1]) : 1) || 1,
-        episode: Number(epMatch[2]) || 0,
+        season,
+        episode: parsedEp.episode || 0,
+        ...(seasonDir ? { seasonDir } : {}),
         outputPath: `${showRel}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`,
         size: stat.size,
         mtimeMs: stat.mtimeMs,

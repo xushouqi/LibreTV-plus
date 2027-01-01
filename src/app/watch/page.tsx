@@ -37,6 +37,7 @@ import { isLibraryTranscodeUrl } from '@/lib/library-transcode';
 import {
   LIBRARY_PLAYBACK_SOURCE_KEY,
   findLibraryBrowseItemByEpisodeUrl,
+  groupLibraryEpisodesBySeason,
   normalizeLibraryBrowseResponse,
   resolveLibraryEpisodeIndex,
 } from '@/lib/library-browse-client';
@@ -187,9 +188,16 @@ function WatchContent() {
 
   /** 库内播放当前集的真实集号（1 起；电影为 1） */
   const libraryEpisode = libraryBrowseEpisodes[currentIndex]?.episode ?? libraryEpisodeParam;
+  /** 库内播放当前集所属季目录名（多季时用于标题与侧栏高亮） */
+  const librarySeasonDir = isLibrarySource ? libraryBrowseEpisodes[currentIndex]?.seasonDir : undefined;
 
-  /** 页面标题：剧集/综艺多集时拼「第N集」（库内播放按当前集的真实集号） */
-  const displayTitle = isLibrarySource && libraryEpisode > 1 ? `${videoTitle} 第${libraryEpisode}集` : videoTitle;
+  /** 页面标题：剧集/综艺多集时拼「第N集」（库内播放按当前集的真实集号；多季时带季目录名） */
+  const displayTitle =
+    isLibrarySource && librarySeasonDir
+      ? `${videoTitle} ${librarySeasonDir} 第${libraryEpisode}集`
+      : isLibrarySource && libraryEpisode > 1
+        ? `${videoTitle} 第${libraryEpisode}集`
+        : videoTitle;
 
   // 当前播放地址：库内播放取剧集列表里的当前集（列表未就绪时退回 URL 里的文件地址）；
   // 其它模式优先取剧集列表中的当前集，其次直连 URL 参数
@@ -418,6 +426,28 @@ function WatchContent() {
   }, [currentIndex, episodes.length, goEpisode]);
 
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
+
+  /**
+   * 库内播放：剧集侧栏按季分组（20270101）。
+   * 每个分组保留该季各集的全局下标（realIndex），与 orderedEpisodes 顺序一致
+   * （倒序时组内集与季组同时反转；非库内播放无分组）。
+   */
+  const librarySeasonGroups = useMemo(() => {
+    if (!isLibrarySource) return null;
+    const groups = groupLibraryEpisodesBySeason(libraryBrowseEpisodes);
+    if (groups.length <= 1) return null;
+    const ordered = reversed ? [...groups].reverse() : groups;
+    return ordered.map((g) => ({
+      ...g,
+      episodes: reversed ? [...g.episodes].reverse() : g.episodes,
+    }));
+  }, [isLibrarySource, libraryBrowseEpisodes, reversed]);
+  const showLibrarySeasonGroups = Boolean(librarySeasonGroups && librarySeasonGroups.length > 1);
+  /** 侧栏用：按当前排序展开的全局下标序列（分组展示与平铺共用同一顺序） */
+  const orderedEpisodeIndices = useMemo(() => {
+    if (!showLibrarySeasonGroups || !librarySeasonGroups) return orderedEpisodes;
+    return librarySeasonGroups.flatMap((g) => g.episodes.map((x) => x.index));
+  }, [showLibrarySeasonGroups, librarySeasonGroups, orderedEpisodes]);
 
   // 首次渲染先等入库任务拉完：否则播放器会先用源站地址起播、任务到达后又切到缓存地址重启一次。
   // 一旦播放器已经挂载过，后续任务列表刷新/状态晚到都不得再把播放器卸载重建（会黑屏丢进度）。
@@ -721,9 +751,43 @@ function WatchContent() {
               ) : (
                 <EmptyState variant="plain" title="暂无剧集信息" />
               )
+            ) : showLibrarySeasonGroups && librarySeasonGroups ? (
+              <div className="max-h-[65vh] overflow-y-auto scrollbar-thin pr-1 space-y-3">
+                {librarySeasonGroups.map((group) => (
+                  <div key={group.key}>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <h3
+                        className={cn(
+                          'text-xs font-semibold truncate',
+                          group.episodes.some((x) => x.index === currentIndex) ? 'text-accent' : 'text-muted'
+                        )}
+                        title={group.title}
+                      >
+                        {group.title}
+                      </h3>
+                      <span className="text-[11px] text-faint shrink-0">{group.episodes.length} 集</span>
+                    </div>
+                    <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-4 gap-1.5">
+                      {group.episodes.map(({ ep, index: realIndex }) => (
+                        <EpisodeButton
+                          key={realIndex}
+                          index={realIndex}
+                          label={String(ep.episode)}
+                          title={`${group.title} · 第 ${ep.episode} 集${ep.title ? ` · ${ep.title}` : ''}${
+                            libraryCachedSet.has(realIndex) ? '（已入库，播放时自动使用媒体库缓存）' : ''
+                          }`}
+                          active={realIndex === currentIndex}
+                          cached={libraryCachedSet.has(realIndex)}
+                          onClick={() => goEpisode(realIndex)}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : (
               <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-4 gap-1.5 max-h-[65vh] overflow-y-auto scrollbar-thin pr-1">
-                {orderedEpisodes.map((realIndex) => (
+                {orderedEpisodeIndices.map((realIndex) => (
                   <EpisodeButton
                     key={realIndex}
                     index={realIndex}
@@ -786,6 +850,7 @@ function WatchContent() {
 function EpisodeButton({
   index,
   label,
+  title,
   active,
   cached,
   onClick,
@@ -793,6 +858,8 @@ function EpisodeButton({
   index: number;
   /** 按钮文案：默认按下标显示；媒体库内播放入口传真实集号（集号可能不连续） */
   label?: string;
+  /** 悬停提示（显式传入时覆盖默认「第 N 集」提示） */
+  title?: string;
   active: boolean;
   /** 该集已入库（媒体库有缓存，播放时自动命中） */
   cached?: boolean;
@@ -809,7 +876,7 @@ function EpisodeButton({
       ref={ref}
       className={cn('btn btn-sm !px-1 relative', active ? 'episode-active' : 'btn-ghost')}
       onClick={onClick}
-      title={cached ? `第 ${index + 1} 集（已入库，播放时自动使用媒体库缓存）` : undefined}
+      title={title ?? (cached ? `第 ${index + 1} 集（已入库，播放时自动使用媒体库缓存）` : undefined)}
     >
       {label ?? index + 1}
       {cached && (

@@ -22,6 +22,7 @@ import {
   describeEpisodeNumbers,
   formatEpisodeDuration,
   formatLibrarySize,
+  groupLibraryEpisodesBySeason,
   isLibraryLocalPosterUrl,
   normalizeLibraryBrowseResponse,
   sortLibraryBrowseItems,
@@ -107,6 +108,12 @@ export default function LibraryPage() {
   }, [items, kind, query, sort, subscribedIds]);
 
   const openItem = useMemo(() => items.find((it) => it.id === openItemId) ?? null, [items, openItemId]);
+  /** 抽屉选集按季分组（groups[index] 保留该集在 openItem.episodes 的全局下标） */
+  const openSeasonGroups = useMemo(
+    () => groupLibraryEpisodesBySeason(openItem?.episodes ?? []),
+    [openItem]
+  );
+  const showSeasonTitles = openItem?.kind !== 'movie' && openSeasonGroups.length > 1;
 
   const playEpisode = (item: LibraryBrowseItem, episodeIndex: number) => {
     const ep = item.episodes[episodeIndex];
@@ -392,30 +399,44 @@ export default function LibraryPage() {
                   删除整部
                 </button>
               </div>
-              <div className="grid grid-cols-5 sm:grid-cols-8 gap-2 max-h-[45vh] overflow-y-auto scrollbar-thin pr-1">
-                {openItem.episodes.map((ep, i) => (
-                  <div key={`${ep.season}-${ep.episode}`} className="relative group/ep">
-                    <button
-                      type="button"
-                      className="btn btn-sm !px-1 btn-ghost w-full"
-                      title={
-                        ep.title
-                          ? `第 ${ep.episode} 集 · ${ep.title}${ep.durationSeconds ? ` · ${formatEpisodeDuration(ep.durationSeconds)}` : ''}`
-                          : `第 ${ep.episode} 集`
-                      }
-                      onClick={() => playEpisode(openItem, i)}
-                    >
-                      {ep.episode}
-                    </button>
-                    <button
-                      type="button"
-                      className="absolute -right-1 -top-1 z-10 rounded-full bg-danger p-0.5 text-white shadow transition-opacity opacity-100 sm:opacity-0 sm:group-hover/ep:opacity-100 focus-visible:opacity-100"
-                      onClick={() => askDeleteEpisode(openItem, ep)}
-                      title={`删除第 ${ep.episode} 集`}
-                      aria-label={`删除第 ${ep.episode} 集`}
-                    >
-                      <Icon name="close" className="w-2.5 h-2.5" />
-                    </button>
+              <div className="max-h-[45vh] overflow-y-auto scrollbar-thin pr-1 space-y-3">
+                {openSeasonGroups.map((group) => (
+                  <div key={group.key}>
+                    {showSeasonTitles && (
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <h4 className="text-xs font-semibold text-muted truncate" title={group.title}>
+                          {group.title}
+                        </h4>
+                        <span className="text-[11px] text-faint shrink-0">{group.episodes.length} 集</span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-5 sm:grid-cols-8 gap-2">
+                      {group.episodes.map(({ ep, index: i }) => (
+                        <div key={`${ep.season}-${ep.episode}`} className="relative group/ep">
+                          <button
+                            type="button"
+                            className="btn btn-sm !px-1 btn-ghost w-full"
+                            title={
+                              ep.title
+                                ? `${showSeasonTitles && group.title ? `${group.title} · ` : ''}第 ${ep.episode} 集 · ${ep.title}${ep.durationSeconds ? ` · ${formatEpisodeDuration(ep.durationSeconds)}` : ''}`
+                                : `${showSeasonTitles && group.title ? `${group.title} · ` : ''}第 ${ep.episode} 集`
+                            }
+                            onClick={() => playEpisode(openItem, i)}
+                          >
+                            {ep.episode}
+                          </button>
+                          <button
+                            type="button"
+                            className="absolute -right-1 -top-1 z-10 rounded-full bg-danger p-0.5 text-white shadow transition-opacity opacity-100 sm:opacity-0 sm:group-hover/ep:opacity-100 focus-visible:opacity-100"
+                            onClick={() => askDeleteEpisode(openItem, ep)}
+                            title={`删除第 ${ep.episode} 集`}
+                            aria-label={`删除第 ${ep.episode} 集`}
+                          >
+                            <Icon name="close" className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 ))}
               </div>

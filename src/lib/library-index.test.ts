@@ -174,3 +174,89 @@ describe('scanLibrary 封面归属', () => {
     });
   });
 });
+
+describe('多季目录与人工命名集号（20270101）', () => {
+  it('parseSeasonDirName 识别各类季子目录名并保留目录原名', async () => {
+    const { parseSeasonDirName } = await import('./library-index');
+    const cases: Array<[string, number]> = [
+      ['Season1', 1],
+      ['Season 01', 1],
+      ['season 4', 4],
+      ['SE02', 2],
+      ['S03', 3],
+      ['S1-S7', 1],
+      ['第3季', 3],
+      ['第十一季', 11],
+      ['老友记第10季', 10],
+      ['生活大爆炸第01季', 1],
+      ['假如 S02', 2],
+      ['洛基 S01', 1],
+      ['冰与火之歌S01.权力的游戏.2011.1080p.Blu-ray', 1],
+      ['琅琊榜2.风起长林', 2],
+      ['惊奇女士01', 1],
+    ];
+    for (const [name, season] of cases) {
+      const parsed = parseSeasonDirName(name);
+      expect(parsed, name).not.toBeNull();
+      expect(parsed!.season, name).toBe(season);
+      expect(parsed!.dirName, name).toBe(name);
+    }
+    // 花絮、版本、年份等不是季目录
+    for (const name of ['Season1.Extras', '花絮', '8集版', '1995', '2026', '惊奇女士集结花絮', '纪录片《惊奇女士粉丝指南》', '续命之徒', '']) {
+      expect(parseSeasonDirName(name), name).toBeNull();
+    }
+  });
+
+  it('parseEpisodeOfFile 覆盖标准 / 点分 / E01 / 方括号 / 纯数字，并跳过花絮与广告', async () => {
+    const { parseEpisodeOfFile } = await import('./library-index');
+    expect(parseEpisodeOfFile('老友记.friends.s10e01.中英字幕.mp4', null)).toEqual({ season: 10, episode: 1 });
+    expect(parseEpisodeOfFile('24小时.1080P.H265.SE02.01.mkv', null)).toEqual({ season: 2, episode: 1 });
+    expect(parseEpisodeOfFile('S3.01.mkv', null)).toEqual({ season: 3, episode: 1 });
+    expect(parseEpisodeOfFile('S01.01.mkv', null)).toEqual({ season: 1, episode: 1 });
+    expect(parseEpisodeOfFile('知否，知否E01.mp4', null)).toEqual({ season: 1, episode: 1 });
+    expect(parseEpisodeOfFile('对手.E01.4K.mp4', null)).toEqual({ season: 1, episode: 1 });
+    expect(parseEpisodeOfFile('[01]诱敌深入.mkv', 1)).toEqual({ season: 1, episode: 1 });
+    expect(parseEpisodeOfFile('[01]诱敌深入.mkv', null)).toBeNull(); // 方括号集号必须靠季目录
+    expect(parseEpisodeOfFile('01.mp4', null)).toEqual({ season: 1, episode: 1 });
+    // 花絮 / 广告 / 特辑跳过
+    expect(parseEpisodeOfFile('Growing.Pains.S01E22.Extra.Lap.梦魂牵绕.mkv', 1)).toBeNull();
+    expect(parseEpisodeOfFile('The.Big.Bang.Theory.S12E25.Extras.2018.mkv', 12)).toBeNull();
+    expect(parseEpisodeOfFile('[ 更多高清剧集下载请访问 www.BTHDTV.com ].mkv', 1)).toBeNull();
+    expect(parseEpisodeOfFile('老友记重聚特辑.2021.HD1080p..mp4', null)).toBeNull();
+  });
+
+  it('扫描时记录季目录名：老友记第N季 / season 1 / 琅琊榜2.风起长林 / 剧根无季目录 / 目录矛盾不记', async () => {
+    await write('tv/老友记.Friends/老友记第1季/老友记.friends.s01e01.mp4');
+    await write('tv/老友记.Friends/老友记第2季/老友记.friends.s02e01.mp4');
+    await write('tv/太空堡垒 (1985)/season 1/[01]诱敌深入.mkv');
+    await write('tv/琅琊榜/01.mp4');
+    await write('tv/琅琊榜/琅琊榜2.风起长林/01.mp4');
+    await write('tv/某剧/Season 02/某剧.S01E01.mp4');
+    const snap = await getLibraryIndexWithPosters({ force: true });
+    const byPath = new Map(snap.entries.map((e) => [e.outputPath, e]));
+
+    const s1 = byPath.get('tv/老友记.Friends/老友记第1季/老友记.friends.s01e01.mp4')!;
+    expect(s1.season).toBe(1);
+    expect(s1.seasonDir).toBe('老友记第1季');
+    const s2 = byPath.get('tv/老友记.Friends/老友记第2季/老友记.friends.s02e01.mp4')!;
+    expect(s2.seasonDir).toBe('老友记第2季');
+
+    const sb = byPath.get('tv/太空堡垒 (1985)/season 1/[01]诱敌深入.mkv')!;
+    expect(sb.season).toBe(1);
+    expect(sb.episode).toBe(1);
+    expect(sb.seasonDir).toBe('season 1');
+
+    const lyb1 = byPath.get('tv/琅琊榜/01.mp4')!;
+    expect(lyb1.season).toBe(1);
+    expect(lyb1.seasonDir).toBeUndefined();
+    const lyb2 = byPath.get('tv/琅琊榜/琅琊榜2.风起长林/01.mp4')!;
+    expect(lyb2.season).toBe(2);
+    expect(lyb2.episode).toBe(1);
+    expect(lyb2.seasonDir).toBe('琅琊榜2.风起长林');
+
+    // 目录季号与文件名季号矛盾：不记季目录（避免把第 1 季的集挂到 Season 02 下）
+    const conflict = byPath.get('tv/某剧/Season 02/某剧.S01E01.mp4')!;
+    expect(conflict.season).toBe(1);
+    expect(conflict.seasonDir).toBeUndefined();
+  });
+});

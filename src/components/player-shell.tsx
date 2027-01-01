@@ -33,6 +33,27 @@ import {
   withAudioOrdinalInUrl,
   withBurnSubStreamInUrl,
 } from '@/lib/library-track-client';
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  SUBTITLE_COLOR_PRESETS,
+  SUBTITLE_EDGE_OPTIONS,
+  SUBTITLE_FONT_OPTIONS,
+  SUBTITLE_LINE_CSS,
+  buildSubtitleCssVars,
+  buildSubtitleInlineStyle,
+  buildSubtitleStyleSummary,
+  clampSubtitleBackgroundOpacity,
+  clampSubtitleBottomPx,
+  clampSubtitleFontSize,
+  loadSubtitleStyle,
+  normalizeSubtitleFontFamily,
+  normalizeHexColor,
+  resolveSubtitleFontLabel,
+  saveSubtitleStyle,
+  subtitleColorLabel,
+  subtitleEdgeLabel,
+  type SubtitleStyle,
+} from '@/lib/subtitle-style';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import {
   findActiveSegment,
@@ -57,6 +78,10 @@ const round1 = (v: number) => Math.round(v * 10) / 10;
 const LIBRARY_AUDIO_SETTING = 'library-audio';
 const LIBRARY_SUBTITLE_SETTING = 'library-subtitle';
 const LIBRARY_SUBTITLE_OFFSET_SETTING = 'library-subtitle-offset';
+const LIBRARY_SUBTITLE_STYLE_SETTING = 'library-subtitle-style';
+
+/** 字幕样式补充 <style> 的 DOM id（由 ensureSubtitleStyleElement 幂等注入） */
+const SUBTITLE_STYLE_STYLE_ID = 'happytv-subtitle-style';
 
 /**
  * 播放器外壳：ArtPlayer + hls.js（旧版 player.js 的 React 化）。
@@ -225,6 +250,12 @@ export function PlayerShell({
   // 当前烧录进画面的位图字幕流索引（null = 未烧录；由播放地址里的 sub 参数推导）
   const burnSubStreamRef = useRef<number | null>(null);
   const subtitleOffsetRef = useRef(0);
+  // 文本字幕样式（字体/字号/颜色/描边/背景/底部位置）：跨字幕、换集、烧录态切回保持，
+  // 首次在创建播放器时从 localStorage 载入（避免 SSR 阶段读取）
+  const subtitleStyleRef = useRef<SubtitleStyle>({ ...DEFAULT_SUBTITLE_STYLE });
+  const subtitleStyleLoadedRef = useRef(false);
+  // 已构建的「字幕样式」设置二级菜单快照（JSON）：样式未变时复用旧菜单，避免重建面板
+  const subtitleStyleMenuSnapshotRef = useRef('');
   // 当前播放地址对应的轨道清单（非媒体库地址 / 拉取失败时为 null）
   const libraryTracksRef = useRef<{
     relPath: string;
@@ -640,6 +671,221 @@ export function PlayerShell({
     '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>';
   const LIBRARY_SUBTITLE_ICON =
     '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M20 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zM4 12h4v2H4v-2zm10 6H4v-2h10v2zm6 0h-4v-2h4v2zm0-4H10v-2h10v2z"/></svg>';
+  const LIBRARY_SUBTITLE_STYLE_ICON =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M3 17H1V7h2v10zm4-4H5V7h2v6zm4 4H9V7h2v10zm4-2h-2V7h2v8zm4 0h-2V7h2v8zm4-2h-2V7h2v6z"/></svg>';
+
+  /** 应用文本字幕样式：字号/底部位置/行背景走 CSS 变量，字体/颜色/阴影走字幕层内联样式 */
+  const applySubtitleStyle = () => {
+    const art = artRef.current;
+    if (!art) return;
+    const style = subtitleStyleRef.current;
+    try {
+      const vars = buildSubtitleCssVars(style);
+      Object.entries(vars).forEach(([name, value]) => art.cssVar(name, value));
+    } catch {
+      /* 播放器未就绪时忽略 */
+    }
+    try {
+      const inline = buildSubtitleInlineStyle(style);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const subtitle = (art as any).subtitle;
+      if (typeof subtitle?.style === 'function') subtitle.style(inline);
+    } catch {
+      /* 同上 */
+    }
+  };
+
+  /** 注入字幕样式表（全局唯一 <style>，幂等）：<style> 不能放进 SSR 返回的 JSX 里，改由 effect 挂载 */
+  const ensureSubtitleStyleElement = () => {
+    if (typeof document === 'undefined') return;
+    if (document.getElementById(SUBTITLE_STYLE_STYLE_ID)) return;
+    const el = document.createElement('style');
+    el.id = SUBTITLE_STYLE_STYLE_ID;
+    el.textContent = SUBTITLE_LINE_CSS;
+    document.head.appendChild(el);
+  };
+
+  /** 刷新「字幕样式」设置项右侧摘要（就地改 DOM，不重建面板，避免打断滑块拖动/子菜单） */
+  const updateSubtitleStyleTooltip = () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const setting = (artRef.current as any)?.setting;
+    const item = setting?.find?.(LIBRARY_SUBTITLE_STYLE_SETTING);
+    if (item && item.$tooltip) {
+      item.tooltip = escapeSettingHtml(buildSubtitleStyleSummary(subtitleStyleRef.current));
+    }
+  };
+
+  /**
+   * 样式变更：写 ref、持久化、即时生效。
+   * 默认不重建设置面板（setting.update 会 render() 回根面板，并销毁正在拖动的 range 输入框、
+   * 打断子菜单展开）；只就地刷新「字幕样式」右侧摘要。
+   * rebuildUi=true 仅用于「恢复默认」这类需要整体重置各子项摘要的场合。
+   */
+  const changeSubtitleStyle = (patch: Partial<SubtitleStyle>, rebuildUi = false) => {
+    subtitleStyleRef.current = saveSubtitleStyle({ ...subtitleStyleRef.current, ...patch });
+    applySubtitleStyle();
+    if (rebuildUi) syncLibrarySettingsUi();
+    else updateSubtitleStyleTooltip();
+  };
+
+  /** 恢复默认字幕样式 */
+  const resetSubtitleStyle = () => {
+    subtitleStyleRef.current = saveSubtitleStyle({ ...DEFAULT_SUBTITLE_STYLE });
+    applySubtitleStyle();
+    syncLibrarySettingsUi();
+    showHint('已恢复默认字幕样式');
+  };
+
+  /**
+   * 构建「字幕样式」二级设置菜单（ArtPlayer selector 子项）。
+   * 说明：ArtPlayer 的二级面板里，叶子项点击后走父项的 onSelect（不调叶子自身的 onClick），
+   * 因此所有样式写入都放在父项 onSelect 里。
+   */
+  const buildSubtitleStyleMenu = () => {
+    const style = subtitleStyleRef.current;
+    const applySelect = (patch: Partial<SubtitleStyle>, label: string) => {
+      changeSubtitleStyle(patch);
+      return escapeSettingHtml(label);
+    };
+    const fontChoices = SUBTITLE_FONT_OPTIONS.map((o) => ({
+      value: o.value,
+      name: `subtitle-font-${o.label}`,
+      html: escapeSettingHtml(o.label),
+      default: normalizeSubtitleFontFamily(o.value) === style.fontFamily,
+    }));
+    const customFontItem = {
+      value: '__custom__',
+      name: 'subtitle-font-custom',
+      html: '自定义字体族…',
+      default: false,
+    };
+    const colorChoices = SUBTITLE_COLOR_PRESETS.map((o) => ({
+      value: o.value,
+      name: `subtitle-color-${o.label}`,
+      html: escapeSettingHtml(o.label),
+      default: o.value === style.color,
+    }));
+    const edgeChoices = SUBTITLE_EDGE_OPTIONS.map((o) => ({
+      value: o.value,
+      name: `subtitle-edge-${o.value}`,
+      html: escapeSettingHtml(o.label),
+      default: o.value === style.edgeStyle,
+    }));
+    const edgeColorChoices = SUBTITLE_COLOR_PRESETS.map((o) => ({
+      value: o.value,
+      name: `subtitle-edgecolor-${o.label}`,
+      html: escapeSettingHtml(o.label),
+      default: o.value === style.edgeColor,
+    }));
+    const bgColorChoices = SUBTITLE_COLOR_PRESETS.map((o) => ({
+      value: o.value,
+      name: `subtitle-bgcolor-${o.label}`,
+      html: escapeSettingHtml(o.label),
+      default: o.value === style.backgroundColor,
+    }));
+    return [
+      {
+        name: 'subtitle-style-font',
+        html: '字体',
+        tooltip: escapeSettingHtml(resolveSubtitleFontLabel(style.fontFamily)),
+        selector: [...fontChoices, customFontItem],
+        onSelect: (item: { value: string; html: string }) => {
+          if (item.value === '__custom__') {
+            const current = subtitleStyleRef.current.fontFamily;
+            const input =
+              typeof window !== 'undefined' && typeof window.prompt === 'function'
+                ? window.prompt('输入 CSS font-family（如 "Noto Sans SC", sans-serif）', current)
+                : null;
+            if (input === null) return escapeSettingHtml(resolveSubtitleFontLabel(current));
+            const next = normalizeSubtitleFontFamily(input);
+            changeSubtitleStyle({ fontFamily: next });
+            showHint(next ? `字体族：${resolveSubtitleFontLabel(next)}` : '已恢复默认字体');
+            return escapeSettingHtml(resolveSubtitleFontLabel(next));
+          }
+          const font = normalizeSubtitleFontFamily(item.value);
+          return applySelect({ fontFamily: font }, resolveSubtitleFontLabel(font));
+        },
+      },
+      {
+        name: 'subtitle-style-font-size',
+        html: '字号',
+        tooltip: `${style.fontSizePx}px`,
+        range: [style.fontSizePx, 16, 48, 1],
+        onChange: (item: { range: number[] }) => {
+          const v = clampSubtitleFontSize(item.range[0]);
+          // 拖动中的 range 不重建面板（重建会打断拖动），只标记快照失效，下次同步时刷新摘要
+          changeSubtitleStyle({ fontSizePx: v }, false);
+          return `${v}px`;
+        },
+      },
+      {
+        name: 'subtitle-style-color',
+        html: '文字颜色',
+        tooltip: escapeSettingHtml(subtitleColorLabel(style.color)),
+        selector: colorChoices,
+        onSelect: (item: { value: string }) =>
+          applySelect({ color: normalizeHexColor(item.value) ?? style.color }, subtitleColorLabel(item.value)),
+      },
+      {
+        name: 'subtitle-style-edge',
+        html: '描边样式',
+        tooltip: escapeSettingHtml(subtitleEdgeLabel(style.edgeStyle)),
+        selector: edgeChoices,
+        onSelect: (item: { value: SubtitleStyle['edgeStyle'] }) =>
+          applySelect({ edgeStyle: item.value }, subtitleEdgeLabel(item.value)),
+      },
+      {
+        name: 'subtitle-style-edge-color',
+        html: '描边颜色',
+        tooltip: escapeSettingHtml(subtitleColorLabel(style.edgeColor)),
+        selector: edgeColorChoices,
+        onSelect: (item: { value: string }) =>
+          applySelect({ edgeColor: normalizeHexColor(item.value) ?? style.edgeColor }, subtitleColorLabel(item.value)),
+      },
+      {
+        name: 'subtitle-style-bg-color',
+        html: '背景颜色',
+        tooltip: escapeSettingHtml(subtitleColorLabel(style.backgroundColor)),
+        selector: bgColorChoices,
+        onSelect: (item: { value: string }) =>
+          applySelect(
+            { backgroundColor: normalizeHexColor(item.value) ?? style.backgroundColor },
+            subtitleColorLabel(item.value)
+          ),
+      },
+      {
+        name: 'subtitle-style-bg-opacity',
+        html: '背景透明度',
+        tooltip: `${style.backgroundOpacity}%`,
+        range: [style.backgroundOpacity, 0, 100, 5],
+        onChange: (item: { range: number[] }) => {
+          const v = clampSubtitleBackgroundOpacity(item.range[0]);
+          changeSubtitleStyle({ backgroundOpacity: v }, false);
+          return `${v}%`;
+        },
+      },
+      {
+        name: 'subtitle-style-bottom',
+        html: '底部位置',
+        tooltip: `${style.bottomPx}px`,
+        range: [style.bottomPx, 0, 120, 1],
+        onChange: (item: { range: number[] }) => {
+          const v = clampSubtitleBottomPx(item.range[0]);
+          changeSubtitleStyle({ bottomPx: v }, false);
+          return `${v}px`;
+        },
+      },
+      {
+        name: 'subtitle-style-reset',
+        html: '恢复默认',
+        tooltip: '重置',
+        onClick: () => {
+          resetSubtitleStyle();
+          return '已恢复默认';
+        },
+      },
+    ];
+  };
 
   /** 清空当前字幕显示与 cues（用空 WebVTT 替换轨道，避免残留 last cues） */
   const clearSubtitle = () => {
@@ -658,7 +904,7 @@ export function PlayerShell({
     }
   };
 
-  /** 重绘设置面板里的媒体库三项（音轨 / 字幕 / 字幕偏移）：没有对应轨道则移除 */
+  /** 重绘设置面板里的媒体库四项（音轨 / 字幕 / 字幕偏移 / 字幕样式）：没有对应轨道则移除 */
   const syncLibrarySettingsUi = () => {
     const art = artRef.current;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -751,6 +997,30 @@ export function PlayerShell({
       });
     } else if (setting.find(LIBRARY_SUBTITLE_OFFSET_SETTING)) {
       setting.remove(LIBRARY_SUBTITLE_OFFSET_SETTING);
+    }
+
+    // 4) 字幕样式（字体/字号/颜色/描边/背景/底部位置）：仅文本字幕可调；
+    //    位图字幕由服务端硬烧录进画面，样式已定型，不提供该项
+    const hasTextSubtitle = subtitles.some((s) => !s.bitmap);
+    if (subtitles.length > 0 && burnSubStreamRef.current === null && hasTextSubtitle) {
+      const existing = setting.find(LIBRARY_SUBTITLE_STYLE_SETTING);
+      const snapshot = JSON.stringify(subtitleStyleRef.current);
+      if (!existing || snapshot !== subtitleStyleMenuSnapshotRef.current) {
+        subtitleStyleMenuSnapshotRef.current = snapshot;
+        setting.update({
+          name: LIBRARY_SUBTITLE_STYLE_SETTING,
+          html: '字幕样式',
+          icon: LIBRARY_SUBTITLE_STYLE_ICON,
+          tooltip: escapeSettingHtml(buildSubtitleStyleSummary(subtitleStyleRef.current)),
+          selector: buildSubtitleStyleMenu(),
+          onSelect: () => '',
+        });
+      } else {
+        existing.tooltip = escapeSettingHtml(buildSubtitleStyleSummary(subtitleStyleRef.current));
+      }
+    } else if (setting.find(LIBRARY_SUBTITLE_STYLE_SETTING)) {
+      subtitleStyleMenuSnapshotRef.current = '';
+      setting.remove(LIBRARY_SUBTITLE_STYLE_SETTING);
     }
   };
 
@@ -1135,6 +1405,13 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+    // 字幕样式：注入行背景 CSS、首次创建时从 localStorage 载入并立即套用（跨集/跨源保持）
+    ensureSubtitleStyleElement();
+    if (!subtitleStyleLoadedRef.current) {
+      subtitleStyleLoadedRef.current = true;
+      subtitleStyleRef.current = loadSubtitleStyle();
+    }
+    applySubtitleStyle();
     // 媒体库视频：拉取音轨/字幕清单并注入设置面板（非媒体库地址会直接清空设置项）
     void refreshLibraryTracks(initialUrl);
     // 新字幕轨 cues 载入后恢复用户设置的偏移量（ArtPlayer 的 subtitleOffset 在无 cues 时无效）
@@ -1142,6 +1419,8 @@ export function PlayerShell({
       if (subtitleOffsetRef.current && subtitleIdRef.current) {
         applySubtitleOffset(subtitleOffsetRef.current);
       }
+      // 换轨后 subtitle.switch 会用 option.subtitle（含 style）重设字幕层，补齐自定义样式
+      applySubtitleStyle();
     });
 
     // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。

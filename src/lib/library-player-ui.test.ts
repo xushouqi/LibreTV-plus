@@ -109,3 +109,60 @@ describe('媒体库播放器 · 位图字幕硬烧录（2.25.31）', () => {
     expect(src).toContain('该字幕暂不支持');
   });
 });
+
+describe('媒体库播放器 · 字幕样式设置（2.25.34）', () => {
+  it('样式模块提供默认值、归一化、持久化与 CSS 生成', () => {
+    expect(src).toContain("from '@/lib/subtitle-style'");
+    expect(src).toContain('loadSubtitleStyle()');
+    expect(src).toContain('saveSubtitleStyle(');
+    expect(src).toContain('DEFAULT_SUBTITLE_STYLE');
+  });
+
+  it('设置项名称与文案固定，并挂在 setting.update', () => {
+    expect(src).toContain("const LIBRARY_SUBTITLE_STYLE_SETTING = 'library-subtitle-style'");
+    expect(src).toContain("html: '字幕样式'");
+    expect(src).toContain('setting.remove(LIBRARY_SUBTITLE_STYLE_SETTING)');
+    expect(src).toContain('buildSubtitleStyleMenu()');
+  });
+
+  it('二级菜单覆盖 6 项样式 + 恢复默认', () => {
+    for (const label of [
+      "html: '字体'",
+      "html: '字号'",
+      "html: '文字颜色'",
+      "html: '描边样式'",
+      "html: '描边颜色'",
+      "html: '背景颜色'",
+      "html: '背景透明度'",
+      "html: '底部位置'",
+      "html: '恢复默认'",
+    ]) {
+      expect(src).toContain(label);
+    }
+    // 二级面板叶子项点击走父项 onSelect，样式写入不可放在叶子 onClick 里
+    expect(src).toContain("if (item.value === '__custom__')");
+    expect(src).toContain('changeSubtitleStyle(');
+  });
+
+  it('样式即时生效：CSS 变量 + subtitle.style 内联样式 + 行背景样式表', () => {
+    expect(src).toContain('buildSubtitleCssVars(style)');
+    expect(src).toContain("art.cssVar(name, value)");
+    expect(src).toContain('buildSubtitleInlineStyle(style)');
+    expect(src).toContain('subtitle.style(inline)');
+    expect(src).toContain('SUBTITLE_LINE_CSS');
+    expect(src).toContain('ensureSubtitleStyleElement()');
+  });
+
+  it('换集/切字幕/烧录态切回保持样式；烧录位图时不提供样式项', () => {
+    expect(src).toContain('applySubtitleStyle();');
+    expect(src).toContain('const hasTextSubtitle = subtitles.some((s) => !s.bitmap)');
+    expect(src).toContain('burnSubStreamRef.current === null && hasTextSubtitle');
+  });
+
+  it('滑块拖动/子菜单选择不重建面板（setting.update 会打断交互）', () => {
+    expect(src).toContain('updateSubtitleStyleTooltip()');
+    expect(src).toContain('subtitleStyleMenuSnapshotRef');
+    // 所有 range onChange 走 rebuildUi=false
+    expect(src).not.toMatch(/fontSizePx: v \}, true/);
+  });
+});

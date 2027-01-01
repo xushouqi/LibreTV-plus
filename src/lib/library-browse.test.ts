@@ -662,3 +662,27 @@ describe('多季分组数据（20270101）：seasonDir 透传 / 推导 / 同季�
     expect(sb.episodes[0].seasonDir).toBe('season 1');
   });
 });
+
+describe('同季多目录取最短：短名目录的集被去重掉时也要生效（线上复现）', () => {
+  it('长名目录先出现占住同季同集，短名目录的重复集被丢弃，季标题仍是短名', async () => {
+    const longDir = '生活大爆炸 第一季[全17集][中文字幕].The.Big.Bang.Theory.2007.1080p.BluRay.x265.AC3-BitsTV';
+    const shortDir = '生活大爆炸第01季';
+    const mk = (seasonDir: string, ep: number) =>
+      entry({
+        kind: 'tv',
+        showName: '生活大爆炸',
+        showDir: 'tv/生活大爆炸',
+        baseName: '生活大爆炸',
+        season: 1,
+        episode: ep,
+        seasonDir,
+        outputPath: `tv/生活大爆炸/${seasonDir}/The.Big.Bang.Theory.S01E${String(ep).padStart(2, '0')}.mkv`,
+      });
+    // 长名目录在前（占住第 1 集），短名目录的第 1 集重复被丢弃；短名目录还有独有的第 2 集
+    const entries: LibraryIndexEntry[] = [mk(longDir, 1), mk(shortDir, 1), mk(shortDir, 2)];
+    const res = await buildLibraryBrowse({ tasks: [], entries, posters: [], resolveAbs, readNfo });
+    const tbbt = res.items.find((i) => i.title === '生活大爆炸')!;
+    expect(tbbt.episodes.map((e) => e.episode)).toEqual([1, 2]);
+    expect(tbbt.episodes.map((e) => e.seasonDir)).toEqual([shortDir, shortDir]);
+  });
+});

@@ -258,6 +258,13 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
   }
   const episodic = new Map<string, LibraryBrowseItem & EpisodicGroup>();
   /**
+   * 剧名 → 该剧各集的全部季目录名（20270101 补丁）：
+   * 同季去重只保留先到的一条，之后「同季取最短季目录名」若只看去重后的 episodes，
+   * 短名目录里的集恰好被长名目录先占位时会取不到短名（线上生活大爆炸复现）。
+   * 这里在去重前把每个季目录出现过的所有名字都记下来，收尾取最短。
+   */
+  const seasonDirsByShow = new Map<string, Map<number, string[]>>();
+  /**
    * 20261231：综艺与剧集同存 tv/ 目录，目录本身不再能区分剧集/综艺。
    * 以入库任务记录反推类型：同一剧名只有综艺任务、没有剧集任务时仍按综艺展示，
    * 这样媒体库分类筛选、计数与 NFO/订阅逻辑保持原有语义；无任务记录的手动文件按剧集处理。
@@ -483,6 +490,18 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
     const sameEpisode = group.episodes.some(
       (x) => x.season === episode.season && x.episode === episode.episode
     );
+    if (derivedSeasonDir) {
+      let bySeason = seasonDirsByShow.get(groupKey);
+      if (!bySeason) {
+        bySeason = new Map<number, string[]>();
+        seasonDirsByShow.set(groupKey, bySeason);
+      }
+      const names = bySeason.get(episode.season) || [];
+      if (!names.includes(derivedSeasonDir)) {
+        names.push(derivedSeasonDir);
+        bySeason.set(episode.season, names);
+      }
+    }
     if (!sameEpisode) group.episodes.push(episode);
     group.size += e.size;
     const updated = Math.round(task?.finishedAt || task?.updatedAt || e.mtimeMs || 0);
@@ -490,11 +509,18 @@ export async function buildLibraryBrowse(input: LibraryBrowseBuildInput): Promis
   }
 
   const showItems: LibraryBrowseItem[] = [];
-  for (const g of episodic.values()) {
+  for (const [groupKey, g] of episodic.entries()) {
     g.episodes.sort((a, b) => a.season - b.season || a.episode - b.episode);
     // 同一季有多个季目录（如 生活大爆炸：短名「生活大爆炸第01季」+ 长名「生活大爆炸 第一季[全17集]…」，
-    // 去重后只保留先到的一条）：季标题取该季最短的那个目录名，避免拼接满屏压制信息的长目录名。
+    // 同季同集去重只保留先到的一条）：季标题取该季**所有出现过**的季目录名里最短的那个，
+    // 避免拼接满屏压制信息的长目录名；去重后 episodes 里只剩其中一个名字，不能只看 episodes。
     const seasonDirOf = new Map<number, string>();
+    for (const [season, names] of seasonDirsByShow.get(groupKey) || []) {
+      for (const name of names) {
+        const prev = seasonDirOf.get(season);
+        if (!prev || name.length < prev.length) seasonDirOf.set(season, name);
+      }
+    }
     for (const ep of g.episodes) {
       if (!ep.seasonDir) continue;
       const prev = seasonDirOf.get(ep.season);

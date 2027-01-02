@@ -279,10 +279,26 @@ export function PlayerShell({
   const [undoSkip, setUndoSkip] = useState<{ from: number; segment: ResolvedSegment } | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showHint = (text: string) => {
+  /** 立即清除顶部提示（含常驻提示与自动淡出计时器） */
+  const clearHint = () => {
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setHint('');
+  };
+
+  /**
+   * 顶部提示。sticky=true 时常驻到被下一次提示替换或 clearHint 清除，
+   * 用于字幕提取这类可能要等待数十秒的异步操作（大文件首次提取约需 1 分钟）。
+   */
+  const showHint = (text: string, sticky = false, durationMs = 2500) => {
     setHint(text);
-    if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
-    hintTimerRef.current = setTimeout(() => setHint(''), 2500);
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    if (!sticky) hintTimerRef.current = setTimeout(() => setHint(''), durationMs);
   };
 
   // 片段缓存开启时调大 hls.js 自身缓冲，缓冲之外的空窗由预取器补齐
@@ -902,6 +918,7 @@ export function PlayerShell({
     } catch {
       /* 忽略 */
     }
+    clearHint();
   };
 
   /** 重绘设置面板里的媒体库四项（音轨 / 字幕 / 字幕偏移 / 字幕样式）：没有对应轨道则移除 */
@@ -1130,7 +1147,15 @@ export function PlayerShell({
     const art = artRef.current;
     const lib = libraryTracksRef.current;
     if (!art || !lib) return;
-    showHint(`字幕加载中：${label}`);
+    // 内嵌字幕提取要顺序扫完整个文件：32GB 级 4K MKV 首次约需 1 分钟（服务端缓存后立即返回）。
+    // 期间顶部提示必须常驻（普通提示 2.5s 就淡出，用户会误以为「选了字幕没反应」）；
+    // 超过 1.5s 仍未返回时再补充耗时说明，避免正常小文件也闪现长文案。
+    showHint(`字幕加载中：${label}…`, true);
+    const slowTimer = setTimeout(() => {
+      if (subtitleIdRef.current === id) {
+        showHint(`字幕提取中：${label}（大文件首次提取约需 1 分钟，请稍候）…`, true);
+      }
+    }, 1500);
     const url = buildLibrarySubtitleUrl(lib.relPath, id, lib.exp, lib.sig);
     let tempBlobUrl = '';
     try {
@@ -1158,8 +1183,9 @@ export function PlayerShell({
         subtitleIdRef.current = '';
         clearSubtitle();
       }
-      showHint(`字幕加载失败：${err instanceof Error ? err.message : '未知错误'}`);
+      showHint(`字幕加载失败：${err instanceof Error ? err.message : '未知错误'}`, false, 6000);
     } finally {
+      clearTimeout(slowTimer);
       if (tempBlobUrl) {
         try {
           URL.revokeObjectURL(tempBlobUrl);

@@ -44,11 +44,18 @@ function ffmpegBin(): string {
   return (process.env.LIBRARY_FFMPEG_BIN || 'ffmpeg').trim() || 'ffmpeg';
 }
 
-/** 内嵌字幕提取超时（毫秒；大 MKV 索引 + 提取通常 1-3s） */
-function getSubtitleTimeoutMs(): number {
+/**
+ * 内嵌字幕提取超时（毫秒）。
+ *
+ * 小文件（剧集 mp4/mkv，1-3GB）通常 1-3s；但 ffmpeg 提取字幕必须顺着容器
+ * 顺序扫完整份文件，4K 大 MKV（如 32GB）实测约 60s（~550MB/s），HDD 上更久。
+ * 默认 30s 会让大文件必然 504（Web/安卓选中字幕后什么都不显示），故放宽到
+ * 5 分钟；可用 LIBRARY_SUBTITLE_TIMEOUT_MS 覆盖（最小 3s）。
+ */
+export function getSubtitleTimeoutMs(): number {
   const raw = parseInt(process.env.LIBRARY_SUBTITLE_TIMEOUT_MS || '', 10);
   if (Number.isFinite(raw) && raw >= 3000) return raw;
-  return 30_000;
+  return 300_000;
 }
 
 function runFfmpeg(args: string[], timeoutMs: number): Promise<{ ok: boolean; stdout: Buffer; stderr: string; timedOut: boolean }> {
@@ -99,14 +106,41 @@ interface SubtitleCacheEntry {
 
 interface SubtitleState {
   cache: Map<string, SubtitleCacheEntry>;
+  /** 在途提取任务：同一 key 的并发请求共享一次 ffmpeg 扫描（32GB 大文件不能被重复扫多遍） */
+  pending: Map<string, Promise<string>>;
 }
 
 const SUBTITLE_STATE_KEY = '__libretv_library_subtitle__';
 
 function getSubtitleState(): SubtitleState {
   const g = globalThis as unknown as Record<string, SubtitleState | undefined>;
-  if (!g[SUBTITLE_STATE_KEY]) g[SUBTITLE_STATE_KEY] = { cache: new Map() };
+  if (!g[SUBTITLE_STATE_KEY]) g[SUBTITLE_STATE_KEY] = { cache: new Map(), pending: new Map() };
   return g[SUBTITLE_STATE_KEY]!;
+}
+
+/**
+ * 带缓存 + 在途合并的字幕加载：命中缓存直接返回；同 key 请求在途时复用同一个
+ * Promise；失败不缓存（可重试）。
+ */
+function loadCachedSubtitle(key: string, loader: () => Promise<string>): Promise<string> {
+  const state = getSubtitleState();
+  const cached = state.cache.get(key);
+  if (cached) return Promise.resolve(cached.vtt);
+  const inflight = state.pending.get(key);
+  if (inflight) return inflight;
+  const task: Promise<string> = loader().then(
+    (vtt) => {
+      putCache(key, vtt);
+      state.pending.delete(key);
+      return vtt;
+    },
+    (err) => {
+      state.pending.delete(key);
+      throw err;
+    }
+  );
+  state.pending.set(key, task);
+  return task;
 }
 
 function putCache(key: string, vtt: string): void {
@@ -244,13 +278,11 @@ export async function loadExternalSubtitleVtt(absSub: string, fileName: string):
   if (!stat?.isFile() || stat.size === 0) throw new Error('字幕文件不存在');
   if (stat.size > 8 * 1024 * 1024) throw new Error('字幕文件过大');
   const key = `ext:${absSub}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
-  const cached = getSubtitleState().cache.get(key);
-  if (cached) return cached.vtt;
-  const bytes = await fsp.readFile(absSub);
-  const raw = decodeSubtitleBytes(bytes);
-  const vtt = subtitleToVtt(ext, raw);
-  putCache(key, vtt);
-  return vtt;
+  return loadCachedSubtitle(key, async () => {
+    const bytes = await fsp.readFile(absSub);
+    const raw = decodeSubtitleBytes(bytes);
+    return subtitleToVtt(ext, raw);
+  });
 }
 
 /**
@@ -265,31 +297,28 @@ export async function loadEmbeddedSubtitleVtt(
   const stat = await fsp.stat(absPath).catch(() => null);
   if (!stat?.isFile()) throw new Error('视频文件不存在');
   const key = `emb:${relPath}:${streamIndex}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
-  const cached = getSubtitleState().cache.get(key);
-  if (cached) return cached.vtt;
-
-  const args = [
-    '-hide_banner',
-    '-nostdin',
-    '-loglevel', 'error',
-    '-i', absPath,
-    '-map', `0:${streamIndex}`,
-    '-c:s', 'webvtt',
-    '-f', 'webvtt',
-    'pipe:1',
-  ];
-  const res = await runFfmpeg(args, getSubtitleTimeoutMs());
-  if (res.timedOut) throw new Error('提取内嵌字幕超时');
-  const text = res.stdout.toString('utf8').trim();
-  if (!res.ok || !text) {
-    if (/codec .* not supported|Subtitle encoding currently only possible from text to text/i.test(res.stderr)) {
-      throw new Error('该内嵌字幕是图片字幕，暂不支持');
+  return loadCachedSubtitle(key, async () => {
+    const args = [
+      '-hide_banner',
+      '-nostdin',
+      '-loglevel', 'error',
+      '-i', absPath,
+      '-map', `0:${streamIndex}`,
+      '-c:s', 'webvtt',
+      '-f', 'webvtt',
+      'pipe:1',
+    ];
+    const res = await runFfmpeg(args, getSubtitleTimeoutMs());
+    if (res.timedOut) throw new Error('提取内嵌字幕超时');
+    const text = res.stdout.toString('utf8').trim();
+    if (!res.ok || !text) {
+      if (/codec .* not supported|Subtitle encoding currently only possible from text to text/i.test(res.stderr)) {
+        throw new Error('该内嵌字幕是图片字幕，暂不支持');
+      }
+      throw new Error('提取内嵌字幕失败');
     }
-    throw new Error('提取内嵌字幕失败');
-  }
-  const vtt = subtitleToVtt('vtt', text);
-  putCache(key, vtt);
-  return vtt;
+    return subtitleToVtt('vtt', text);
+  });
 }
 
 /**

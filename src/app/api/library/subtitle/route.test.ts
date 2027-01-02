@@ -156,6 +156,30 @@ describe('GET /api/library/subtitle', () => {
     expect(fakeSpawnCalls).toHaveLength(1);
   });
 
+  it('并发请求同一条内嵌字幕只提取一次（在途请求合并，避免重复扫描大文件）', async () => {
+    fakeSpawnCalls.length = 0;
+    const [a, b] = await Promise.all([
+      GET(req(`?path=${encodeURIComponent(VIDEO_REL)}&sub=e:3`)),
+      GET(req(`?path=${encodeURIComponent(VIDEO_REL)}&sub=e:3`)),
+    ]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(await a.text()).toContain('内嵌字幕');
+    expect(await b.text()).toContain('内嵌字幕');
+    expect(fakeSpawnCalls).toHaveLength(1);
+  });
+
+  it('内嵌字幕提取默认超时 5 分钟（大 MKV 顺序扫描约 60s 起），可用环境变量覆盖', async () => {
+    const { getSubtitleTimeoutMs } = await import('@/lib/library-tracks-service');
+    delete process.env.LIBRARY_SUBTITLE_TIMEOUT_MS;
+    expect(getSubtitleTimeoutMs()).toBe(300_000);
+    process.env.LIBRARY_SUBTITLE_TIMEOUT_MS = '120000';
+    expect(getSubtitleTimeoutMs()).toBe(120_000);
+    process.env.LIBRARY_SUBTITLE_TIMEOUT_MS = '100';
+    expect(getSubtitleTimeoutMs()).toBe(300_000);
+    delete process.env.LIBRARY_SUBTITLE_TIMEOUT_MS;
+  });
+
   it('未启用媒体库 → 503', async () => {
     guardResponse = null;
     delete process.env.LIBRARY_ROOT;

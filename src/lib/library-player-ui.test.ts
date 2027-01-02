@@ -57,6 +57,12 @@ describe('媒体库播放器 · 字幕切换', () => {
     expect(src).toContain("showHint(`已切换字幕：");
   });
 
+  it('字幕提取期间常驻加载提示，超 1.5s 追加耗时说明（大文件首次约 1 分钟）', () => {
+    expect(src).toContain("showHint(`字幕加载中：${label}…`, true)");
+    expect(src).toContain("showHint(`字幕提取中：${label}（大文件首次提取约需 1 分钟，请稍候）…`, true)");
+    expect(src).toContain('clearTimeout(slowTimer)');
+  });
+
   it('字幕偏移夹取并记住；新字幕 cues 载入后恢复偏移', () => {
     expect(src).toContain('clampSubtitleOffset(');
     expect(src).toContain("art.on('subtitleLoad'");

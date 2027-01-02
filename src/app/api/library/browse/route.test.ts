@@ -14,6 +14,13 @@ vi.mock('@/lib/library-service', () => ({
   listLibraryTasks: async () => mockTasks,
 }));
 
+let mockDoubanLinks: Record<string, unknown> = {};
+let mockAutoMatching = false;
+vi.mock('@/lib/library-douban-service', () => ({
+  listLibraryDoubanLinks: async () => mockDoubanLinks,
+  scheduleLibraryDoubanAutoMatch: async () => mockAutoMatching,
+}));
+
 const { GET } = await import('./route');
 
 let root = '';
@@ -55,6 +62,8 @@ beforeEach(async () => {
   process.env.PROXY_SECRET = 'lib-browse-test-secret';
   guardResponse = null;
   mockTasks = [];
+  mockDoubanLinks = {};
+  mockAutoMatching = false;
 });
 
 afterEach(async () => {
@@ -194,5 +203,68 @@ describe('GET /api/library/browse', () => {
     const item = data.items.find((i) => i.title === '越界测试');
     // 即便符号链接存在，也不能读到根目录外的「越界」标题/描述（越界标题字段只可能来自外部 nfo）
     if (item) expect(item.desc).not.toBe('越界');
+  });
+
+  it('已关联豆瓣的条目按豆瓣词条覆盖封面/简介/演员/类型/地区并带上 douban 摘要；未关联条目保持原样', async () => {
+    mockDoubanLinks = {
+      'tv:安娜': {
+        subjectId: '25884746',
+        title: '安娜',
+        year: '2022',
+        cover: 'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg',
+        rating: '7.6',
+        kind: 'tv',
+        desc: '豆瓣简介',
+        genres: ['剧情', '悬疑'],
+        director: '李某某',
+        actors: ['裴秀智'],
+        area: '韩国',
+        manual: true,
+        linkedAt: 1,
+      },
+    };
+    mockAutoMatching = true;
+    const res = await GET(new Request('http://localhost/api/library/browse'));
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      autoMatching: boolean;
+      items: Array<{
+        id: string;
+        posterUrl?: string;
+        desc?: string;
+        year?: string;
+        actors: string[];
+        director?: string;
+        genres: string[];
+        area?: string;
+        douban?: { id: string; title: string; rating?: string; manual: boolean };
+      }>;
+    };
+    expect(data.autoMatching).toBe(true);
+    const anna = data.items.find((i) => i.id === 'tv:安娜')!;
+    expect(anna.douban).toEqual({
+      id: '25884746',
+      title: '安娜',
+      year: '2022',
+      cover: 'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg',
+      rating: '7.6',
+      url: undefined,
+      manual: true,
+    });
+    // 封面换成本站豆瓣封面代理（带原图 url 参数）
+    expect(anna.posterUrl).toContain('/api/library/douban/cover?url=');
+    expect(decodeURIComponent(anna.posterUrl!)).toContain('img1.doubanio.com');
+    expect(anna.desc).toBe('豆瓣简介');
+    expect(anna.actors).toEqual(['裴秀智']);
+    expect(anna.director).toBe('李某某');
+    expect(anna.genres).toEqual(['剧情', '悬疑']);
+    expect(anna.area).toBe('韩国');
+    expect(anna.year).toBe('2022');
+
+    // 未关联条目不受影响
+    const show = data.items.find((i) => i.id === 'tv:两京十五日 (2026)')!;
+    expect(show.douban).toBeUndefined();
+    expect(show.desc).toBe('明朝悬案');
+    expect(show.posterUrl).toContain('/api/library/poster?path=');
   });
 });

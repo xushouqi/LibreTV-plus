@@ -341,6 +341,10 @@ describe('resolveLibraryEpisodeIndex', () => {
 describe('isLibraryLocalPosterUrl', () => {
   it('只把本地封面路由识别为本地（外链封面走代理）', () => {
     expect(isLibraryLocalPosterUrl(`${LIBRARY_POSTER_ROUTE}?path=tv%2Fa%2Fposter.jpg`)).toBe(true);
+    // 豆瓣封面经本站代理（/api/library/douban/cover?url=...）同属本地鉴权路由
+    expect(
+      isLibraryLocalPosterUrl('/api/library/douban/cover?url=' + encodeURIComponent('https://img3.doubanio.com/a.jpg'))
+    ).toBe(true);
     expect(isLibraryLocalPosterUrl('https://img.example.com/a.jpg')).toBe(false);
     expect(isLibraryLocalPosterUrl(undefined)).toBe(false);
   });
@@ -358,6 +362,11 @@ describe('normalizeLibraryBrowseResponse', () => {
     expect(r.items[0]).toMatchObject({ actors: [], genres: [], episodes: [], size: 0 });
 
     expect(normalizeLibraryBrowseResponse(null)).toEqual({ enabled: false, items: [], scannedAt: 0 });
+    // 后台自动匹配标记：仅 true 时带出
+    expect(
+      normalizeLibraryBrowseResponse({ enabled: true, items: [], scannedAt: 1, autoMatching: true }).autoMatching
+    ).toBe(true);
+    expect(normalizeLibraryBrowseResponse({ enabled: true, items: [], scannedAt: 1 }).autoMatching).toBeUndefined();
   });
 });
 

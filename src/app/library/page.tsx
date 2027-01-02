@@ -9,6 +9,7 @@ import { Icon } from '@/components/icon';
 import { SmartImage } from '@/components/smart-image';
 import { Drawer } from '@/components/drawer';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import { LibraryDoubanDialog } from '@/components/library-douban-dialog';
 import { EmptyState, ErrorState, LoadingState } from '@/components/states';
 import { useToast } from '@/components/toast';
 import { useAuth } from '@/components/auth';
@@ -49,6 +50,8 @@ export default function LibraryPage() {
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<LibraryBrowseSort>('updated');
   const [openItemId, setOpenItemId] = useState<string | null>(null);
+  /** 豆瓣关联弹窗的目标条目 id；null 表示未打开 */
+  const [doubanItemId, setDoubanItemId] = useState<string | null>(null);
   /** 海报加载失败的条目 id 集合（回退占位） */
   const [failedPoster, setFailedPoster] = useState<Set<string>>(new Set());
   /** 待确认的删除操作（整条 / 单集）；null 表示无 */
@@ -75,6 +78,10 @@ export default function LibraryPage() {
     queryFn: ({ signal }) => api.libraryBrowse(signal),
     enabled: verified,
     staleTime: 15_000,
+    // 服务端在后台为新条目自动匹配豆瓣词条时（autoMatching=true），每 2.5s 静默重拉一次，
+    // 匹配完成后封面 / 简介 / 评分随关联关系自动更新
+    refetchInterval: (query) =>
+      (query.state.data as { autoMatching?: boolean } | undefined)?.autoMatching ? 2500 : false,
     select: normalizeLibraryBrowseResponse,
   });
   const items = useMemo(() => browseQuery.data?.items ?? [], [browseQuery.data]);
@@ -108,6 +115,11 @@ export default function LibraryPage() {
   }, [items, kind, query, sort, subscribedIds]);
 
   const openItem = useMemo(() => items.find((it) => it.id === openItemId) ?? null, [items, openItemId]);
+  /** 豆瓣关联弹窗的目标条目（从最新列表取，关联后刷新自动带上新封面/评分） */
+  const doubanItem = useMemo(
+    () => items.find((it) => it.id === doubanItemId) ?? null,
+    [items, doubanItemId]
+  );
   /** 抽屉选集按季分组（groups[index] 保留该集在 openItem.episodes 的全局下标） */
   const openSeasonGroups = useMemo(
     () => groupLibraryEpisodesBySeason(openItem?.episodes ?? []),
@@ -359,6 +371,7 @@ export default function LibraryPage() {
                 onPosterFail={() => setFailedPoster((prev) => new Set(prev).add(item.id))}
                 onClick={() => onItemClick(item)}
                 onDelete={() => askDeleteItem(item)}
+                onDouban={() => setDoubanItemId(item.id)}
                 subscribed={subscribedIds.has(item.id)}
                 imageProxyMode={imageProxyMode}
                 customImageProxy={customImageProxy}
@@ -389,15 +402,26 @@ export default function LibraryPage() {
                 <h3 className="text-sm font-semibold text-content">
                   选集（共 {openItem.episodes.length} 集）
                 </h3>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost text-danger hover:bg-danger/10"
-                  onClick={() => askDeleteItem(openItem)}
-                  title="删除整部（含目录内全部剧集与元数据）"
-                >
-                  <Icon name="trash" className="w-3.5 h-3.5" />
-                  删除整部
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setDoubanItemId(openItem.id)}
+                    title="搜索并关联豆瓣词条（封面 / 简介等随关联更新）"
+                  >
+                    <Icon name="link" className="w-3.5 h-3.5" />
+                    {openItem.douban?.rating ? `豆瓣 ${openItem.douban.rating}` : '豆瓣关联'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost text-danger hover:bg-danger/10"
+                    onClick={() => askDeleteItem(openItem)}
+                    title="删除整部（含目录内全部剧集与元数据）"
+                  >
+                    <Icon name="trash" className="w-3.5 h-3.5" />
+                    删除整部
+                  </button>
+                </div>
               </div>
               <div className="max-h-[45vh] overflow-y-auto scrollbar-thin pr-1 space-y-3">
                 {openSeasonGroups.map((group) => (
@@ -448,6 +472,17 @@ export default function LibraryPage() {
         )}
       </Drawer>
 
+      {doubanItem && (
+        <LibraryDoubanDialog
+          item={doubanItem}
+          onClose={() => setDoubanItemId(null)}
+          onChanged={(msg) => {
+            toast(msg, 'success');
+            void browseQuery.refetch();
+          }}
+        />
+      )}
+
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title={deleteTarget?.title ?? ''}
@@ -472,6 +507,7 @@ function LibraryCard({
   onPosterFail,
   onClick,
   onDelete,
+  onDouban,
   subscribed,
   imageProxyMode,
   customImageProxy,
@@ -481,6 +517,8 @@ function LibraryCard({
   onPosterFail: () => void;
   onClick: () => void;
   onDelete: () => void;
+  /** 打开豆瓣关联弹窗 */
+  onDouban: () => void;
   /** 该条目是否命中订阅追更（卡片角标「订阅中」） */
   subscribed: boolean;
   imageProxyMode: 'direct' | 'proxy' | 'custom';
@@ -558,6 +596,22 @@ function LibraryCard({
         aria-label={item.kind === 'movie' ? `删除《${item.title}》` : `删除整部《${item.title}》`}
       >
         <Icon name="trash" className="w-3.5 h-3.5" />
+      </button>
+      {/* 豆瓣关联入口 / 评分徽标：已关联显示「豆瓣 9.1」，未关联显示「豆瓣」 */}
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onDouban();
+        }}
+        className={cn(
+          'absolute right-1.5 top-9 z-10 rounded-md px-1.5 py-0.5 text-[10px] text-white transition-colors',
+          item.douban?.rating ? 'bg-accent/90 hover:bg-accent' : 'bg-black/65 hover:bg-black/85'
+        )}
+        title="搜索并关联豆瓣词条"
+        aria-label={`${item.douban?.rating ? `豆瓣 ${item.douban.rating}` : '豆瓣关联'}：${item.title}`}
+      >
+        {item.douban?.rating ? `豆瓣 ${item.douban.rating}` : '豆瓣'}
       </button>
     </div>
   );

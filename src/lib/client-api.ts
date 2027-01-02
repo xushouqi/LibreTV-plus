@@ -271,6 +271,38 @@ export const api = {
   libraryBrowse: (signal?: AbortSignal) =>
     request<import('./library-client').LibraryBrowseResponse>('/api/library/browse', { signal }),
 
+  /** 媒体库豆瓣搜索：按关键词搜索豆瓣影视条目，返回候选与推荐条目 id */
+  libraryDoubanSearch: (q: string, kind?: string, year?: string) => {
+    const params = new URLSearchParams({ q });
+    if (kind) params.set('kind', kind);
+    if (year) params.set('year', year);
+    return request<import('./library-client').LibraryDoubanSearchResponse>(
+      `/api/library/douban/search?${params.toString()}`
+    );
+  },
+
+  /** 手动关联媒体库条目到所选的豆瓣词条（subjectId 为豆瓣条目 id） */
+  libraryDoubanLink: (itemId: string, subjectId: string) =>
+    request<import('./library-client').LibraryDoubanLinkResponse>('/api/library/douban/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId, subjectId }),
+    }),
+
+  /** 让服务端按片名 / 年份 / 类型重新自动匹配豆瓣词条并关联 */
+  libraryDoubanAuto: (payload: { itemId: string; title: string; year?: string; kind?: string }) =>
+    request<import('./library-client').LibraryDoubanLinkResponse>('/api/library/douban/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  /** 解除媒体库条目的豆瓣关联（记入手动解除名单，自动匹配不再覆盖） */
+  libraryDoubanUnlink: (itemId: string) =>
+    request<{ ok: boolean }>(`/api/library/douban/link?itemId=${encodeURIComponent(itemId)}`, {
+      method: 'DELETE',
+    }),
+
   /** 删除媒体库内容：scope=item 删整条（电影文件 / 整部剧目录），scope=episode 只删某一集 */
   libraryDeleteMedia: (payload: import('./library-client').LibraryDeleteRequest) =>
     request<import('./library-client').LibraryDeleteResponse>('/api/library/delete', {

@@ -225,7 +225,10 @@ export function sortLibraryBrowseItems(items: LibraryBrowseItem[], sort: Library
 
 /** 浏览器端判断海报地址是否为本地媒体库封面路由（需原生 img，不走图片代理） */
 export function isLibraryLocalPosterUrl(url: string | undefined): boolean {
-  return typeof url === 'string' && url.startsWith('/api/library/poster?');
+  return (
+    typeof url === 'string' &&
+    (url.startsWith('/api/library/poster?') || url.startsWith('/api/library/douban/cover?'))
+  );
 }
 
 export interface LibraryWatchParams {
@@ -351,5 +354,6 @@ export function normalizeLibraryBrowseResponse(raw: unknown): LibraryBrowseRespo
       size: typeof it.size === 'number' ? it.size : 0,
     })),
     scannedAt: typeof r.scannedAt === 'number' ? r.scannedAt : 0,
+    ...(r.autoMatching ? { autoMatching: true } : {}),
   };
 }

@@ -273,6 +273,23 @@ export interface LibraryBrowseEpisode {
   durationSeconds?: number;
 }
 
+/** 媒体库条目关联的豆瓣词条摘要（封面/简介等字段已并入条目的对应字段） */
+export interface LibraryDoubanInfo {
+  /** 豆瓣条目 id（subject id） */
+  id: string;
+  title: string;
+  originalTitle?: string;
+  year?: string;
+  /** 豆瓣封面原图地址（img*.doubanio.com） */
+  cover?: string;
+  /** 豆瓣评分（一位小数字符串，如 "9.1"） */
+  rating?: string;
+  /** 豆瓣条目页地址 */
+  url?: string;
+  /** true = 手动选择；false = 自动匹配 */
+  manual: boolean;
+}
+
 /** 媒体库浏览：一部影片 / 一部剧（综艺） */
 export interface LibraryBrowseItem {
   /** 稳定 ID：电影为 `movie:<outputPath>`，剧集/综艺为 `<kind>:<剧名目录>` */
@@ -298,6 +315,8 @@ export interface LibraryBrowseItem {
   size: number;
   /** 可播放文件列表（电影只有 1 条） */
   episodes: LibraryBrowseEpisode[];
+  /** 已关联的豆瓣词条（未关联时缺省） */
+  douban?: LibraryDoubanInfo;
 }
 
 /** GET /api/library/browse 响应 */
@@ -305,4 +324,6 @@ export interface LibraryBrowseResponse {
   enabled: boolean;
   items: LibraryBrowseItem[];
   scannedAt: number;
+  /** 后台是否正在为新条目自动匹配豆瓣词条（客户端可稍后刷新获取结果） */
+  autoMatching?: boolean;
 }

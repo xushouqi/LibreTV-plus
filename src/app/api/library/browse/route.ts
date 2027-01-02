@@ -7,6 +7,11 @@ import { buildLibraryBrowse, emptyBrowseResponse } from '@/lib/library-browse';
 import { readNfoFile } from '@/lib/library-nfo-read';
 //xu 20261231 方案 C 按需转码：HEVC/MKV 等不能被两端直接播放的文件下发转码播放列表地址
 import { resolveLibraryPlaybackUrl } from '@/lib/library-transcode-service';
+import { applyDoubanLinkToItem } from '@/lib/library-douban';
+import {
+  listLibraryDoubanLinks,
+  scheduleLibraryDoubanAutoMatch,
+} from '@/lib/library-douban-service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -49,9 +54,22 @@ export async function GET(req: Request) {
     resolvePlaybackUrl: (relPath, directUrl) => resolveLibraryPlaybackUrl(relPath, directUrl),
     now: Date.now(),
   });
+  // 豆瓣关联：已关联的条目按豆瓣词条覆盖封面 / 简介 / 演员 / 导演 / 类型 / 地区 / 年份；
+  // 未关联的条目排进后台自动匹配队列（不阻塞本次响应），客户端据 autoMatching 稍后刷新。
+  const doubanLinks = await listLibraryDoubanLinks().catch(() => ({}) as Record<string, never>);
+  const items = result.items.map((it) => applyDoubanLinkToItem(it, doubanLinks[it.id]));
+  let autoMatching = false;
+  try {
+    autoMatching = await scheduleLibraryDoubanAutoMatch(
+      result.items.map((it) => ({ id: it.id, title: it.title, year: it.year, kind: it.kind }))
+    );
+  } catch {
+    // 自动匹配调度失败（如数据目录不可写）不影响媒体库浏览
+  }
   return NextResponse.json({
     enabled: true,
-    items: result.items,
+    items,
     scannedAt: Date.now(),
+    autoMatching,
   });
 }
